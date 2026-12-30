@@ -11,7 +11,7 @@ PulseGuard is a zero-cost, privacy-first, browser-native deepfake detection fire
 - **POS rPPG Pulse Extraction (`js/dsp.js`)** - Uses Plane-Orthogonal-to-Skin (POS) projection over dynamically tracked forehead and cheek ROIs to extract subtle blood-volume pulse variations from RGB pixels.
 - **Radix-2 FFT Heart-Rate Analysis (`js/dsp.js`)** - Computes real-time power spectra over a 128-sample sliding window to estimate BPM (45-165 BPM band) and physiological SNR (dB).
 - **Real-Time Face Tracking & Tight Cropping (`js/app.js`)** - Uses MediaPipe Tasks Vision (`blaze_face_short_range`) with bounding-box smoothing to anchor skin ROIs and feed a tightly cropped padded face box into the visual classifier (pausing rPPG updates when no face is tracked, with static ROI fallback if unavailable).
-- **Dual-ONNX Multi-Modal Inference (`models/`, `js/app.js`)** - Runs both `models/pulseguard_visual.onnx` (`MobileNetV3-Small`) and `models/pulseguard_audio.onnx` (`AudioSpoofCNN` over a rolling 64x128 normalized log-Mel spectrogram) 100% client-side via `onnxruntime-web`, with graceful fallback to heuristic DSP signals.
+- **Dual-ONNX Multi-Modal Inference (`models/`, `js/app.js`)** - Runs both `models/pulseguard_visual.onnx` (`MobileNetV3-Large`) and `models/pulseguard_audio.onnx` (`AudioSpoofCNN` over a rolling 64x128 normalized log-Mel spectrogram) 100% client-side via `onnxruntime-web`, with graceful fallback to heuristic DSP signals.
 - **Adaptive Fusion, EMA Smoothing & Reporting (`js/app.js`)** - Applies EMA smoothing (`alpha = 0.2`) across live scores, automatically excludes and re-weights silent or audio-free videos so they are not penalized, and exports one-click JSON forensics reports including `onnxRealProb` and `onnxAudioRealProb`.
 - **Free-GPU Training Pipeline (`python/`)** - Includes PyTorch scripts to train lightweight `MobileNetV3` visual and Mel-spectrogram CNN audio models on Kaggle or Google Colab free T4 GPUs and export them to `.onnx` for `ONNX Runtime Web`.
 
@@ -27,7 +27,7 @@ PulseGuard/
 │   ├── charts.js               # Real-time Chart.js waveform & spectra
 │   └── app.js                  # MediaPipe tracking, Dual-ONNX runtime, EMA & export
 ├── models/
-│   ├── pulseguard_visual.onnx  # Trained MobileNetV3-Small visual model (5.81 MB)
+│   ├── pulseguard_visual.onnx  # Trained MobileNetV3-Large visual model (16.03 MB)
 │   └── pulseguard_audio.onnx   # Trained AudioSpoofCNN audio model (382.9 KB)
 ├── python/
 │   ├── requirements.txt        # PyTorch & ONNX export dependencies
@@ -76,8 +76,10 @@ PulseGuard ships with two trained ONNX models (opset 17) running client-side via
 
 | Modality | Model File | Architecture | Size | Dataset | Best Val Accuracy | Best F1-Score | Best ROC-AUC |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Visual | `models/pulseguard_visual.onnx` | `MobileNetV3-Small` | `5.81 MB` | `ciplab/real-and-fake-face-detection` | `96.51%` (Epoch 10) | `96.73%` (Epoch 10) | `0.9895` (Epoch 9; `0.9893` at Epoch 10) |
+| Visual (v2) | `models/pulseguard_visual.onnx` | `MobileNetV3-Large` | `16.03 MB` | `xhlulu/140k-real-and-fake-faces` (balanced 16k train / 4k val; Random JPEG compression, Gaussian blur, ColorJitter) | `97.72%` (Epoch 8) | `97.72%` (Epoch 8) | `0.9980` (Epoch 8) |
 | Audio | `models/pulseguard_audio.onnx` | `AudioSpoofCNN` | `382.9 KB` | `mohammedabdeldayem/the-fake-or-real-dataset` | `99.83%` (Epochs 9-10) | `99.83%` (Epochs 9-10) | `1.0000` (Epochs 8-10) |
+
+The v2 visual model improves over the initial v1 baseline (`MobileNetV3-Small` on `ciplab/real-and-fake-face-detection`: `96.51%` Acc / `0.9895` AUC) by `+1.21%` accuracy and `+0.0085` ROC-AUC.
 
 > Note: These are held-out validation metrics from their respective public datasets. Real-world cross-dataset evaluation covering unseen vocoders, video/audio compression, and ambient noise is planned as ongoing work.
 
