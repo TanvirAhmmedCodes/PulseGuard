@@ -141,6 +141,29 @@ function computeTemporalFlicker(lapDeltas) {
   return { flickerIndex, temporalScore };
 }
 
+function computeSpectralFlatness(rawFloatDb, sampleRate, minHz = 300, maxHz = 7500) {
+  if (!rawFloatDb || rawFloatDb.length === 0 || !sampleRate) return 0;
+  const nyquist = sampleRate * 0.5;
+  const nBins = rawFloatDb.length;
+  let logSum = 0;
+  let linSum = 0;
+  let count = 0;
+  for (let k = 0; k < nBins; k++) {
+    const hz = (k * nyquist) / nBins;
+    if (hz < minHz) continue;
+    if (hz > maxHz) break;
+    const db = Number.isFinite(rawFloatDb[k]) ? Math.max(-100, Math.min(0, rawFloatDb[k])) : -100;
+    const power = Math.max(1e-12, Math.pow(10, db / 10));
+    logSum += Math.log(power);
+    linSum += power;
+    count++;
+  }
+  if (count === 0) return 0;
+  const geoMean = Math.exp(logSum / count);
+  const arithMean = linSum / count;
+  return Math.min(1, Math.max(0, geoMean / Math.max(arithMean, 1e-12)));
+}
+
 function clampROI(roi, w, h) {
   const x = Math.max(0, Math.min(w - 2, roi.x));
   const y = Math.max(0, Math.min(h - 2, roi.y));

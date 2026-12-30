@@ -1,34 +1,38 @@
 # PulseGuard - Real-Time Multi-Modal Deepfake Firewall
 
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-GitHub%20Pages-06b6d4.svg)](https://tanvirahmmedcodes.github.io/PulseGuard/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-cyan.svg)](LICENSE)
 [![Edge AI](https://img.shields.io/badge/Inference-100%25%20Client--Side-emerald.svg)](#architecture)
 [![Cost](https://img.shields.io/badge/Cost-Zero%20Server%20Cost-blue.svg)](#deployment)
 
-PulseGuard is a zero-cost, privacy-first, browser-native deepfake detection firewall designed for real-time video and audio stream verification. All signal processing runs locally in the user's browser with zero backend API calls.
+**Live Demo:** https://tanvirahmmedcodes.github.io/PulseGuard/
+
+PulseGuard is a zero-cost, privacy-first, browser-native deepfake detection firewall designed for real-time video and audio stream verification. All signal processing and Dual-ONNX v2 neural inference run locally in the user's browser with zero backend API calls or cloud uploads.
 
 ## Key Features
 
-- **POS rPPG Pulse Extraction (`js/dsp.js`)** - Uses Plane-Orthogonal-to-Skin (POS) projection over dynamically tracked forehead and cheek ROIs to extract subtle blood-volume pulse variations from RGB pixels.
-- **Radix-2 FFT Heart-Rate Analysis (`js/dsp.js`)** - Computes real-time power spectra over a 128-sample sliding window to estimate BPM (45-165 BPM band) and physiological SNR (dB).
-- **Real-Time Face Tracking & Tight Cropping (`js/app.js`)** - Uses MediaPipe Tasks Vision (`blaze_face_short_range`) with bounding-box smoothing to anchor skin ROIs and feed a tightly cropped padded face box into the visual classifier (pausing rPPG updates when no face is tracked, with static ROI fallback if unavailable).
-- **Dual-ONNX Multi-Modal Inference (`models/`, `js/app.js`)** - Runs both `models/pulseguard_visual.onnx` (`MobileNetV3-Large`) and `models/pulseguard_audio.onnx` (`AudioSpoofCNN` over a rolling 64x128 normalized log-Mel spectrogram) 100% client-side via `onnxruntime-web`, with graceful fallback to heuristic DSP signals.
-- **Adaptive Fusion, EMA Smoothing & Reporting (`js/app.js`)** - Applies EMA smoothing (`alpha = 0.2`) across live scores, automatically excludes and re-weights silent or audio-free videos so they are not penalized, and exports one-click JSON forensics reports including `onnxRealProb` and `onnxAudioRealProb`.
-- **Free-GPU Training Pipeline (`python/`)** - Includes PyTorch scripts to train lightweight `MobileNetV3` visual and Mel-spectrogram CNN audio models on Kaggle or Google Colab free T4 GPUs and export them to `.onnx` for `ONNX Runtime Web`.
+- **Dual-ONNX v2 Multi-Modal Inference (`models/`, `js/app.js`)** - Runs `models/pulseguard_visual.onnx?v=2` (`MobileNetV3-Large`, `16.03 MB`) and `models/pulseguard_audio.onnx?v=2` (`AudioSpoofCNN`, `382.9 KB`) 100% client-side via `onnxruntime-web` with cache-busted loading, model size tooltips, and graceful heuristic fallback.
+- **Live `Scan Tab` Capture (`index.html`, `js/app.js`)** - Uses `getDisplayMedia({ video: true, audio: true })` to scan live YouTube videos, Google Meet, or Zoom browser tabs in real time without downloading media files.
+- **MediaPipe Face Tracking & Tight Cropping (`js/app.js`, `js/dsp.js`)** - Uses MediaPipe Tasks Vision (`blaze_face_short_range`) with bounding-box smoothing to anchor upper-forehead and cheek ROIs (avoiding eyeglass glare) and feed a padded 1:1 square face crop into the visual model, pausing rPPG updates when no face is tracked.
+- **POS rPPG Pulse & Temporal Flicker Forensics (`js/dsp.js`)** - Combines Plane-Orthogonal-to-Skin (POS) cardiac pulse extraction + Radix-2 FFT SNR with frame-to-frame Laplacian texture flicker scoring (`temporalScore`) to spot Face-Swap blending artifacts.
+- **Calibrated Audio Pipeline (`js/app.js`, `js/dsp.js`)** - Maps `AnalyserNode` (`fftSize=1024`) strictly to `0 - 8000 Hz`, applies `ref=np.max` relative log-Mel normalization (`clamp((melDb - maxDb + 80) / 80, 0, 1)`) matching `librosa.power_to_db`, and blends 300-7500 Hz spectral flatness with `AudioSpoofCNN`.
+- **Agreement-Aware Fusion, Detection Profiles & Telemetry (`js/app.js`)** - Uses 2-stage EMA smoothing (`alpha = 0.25`), selectable **Balanced / Strict / Lenient** profiles, automatic silent-audio exclusion/re-weighting, disagreement explanations, live raw telemetry (`Vis Raw`, `Aud Raw`, `rPPG SNR`, `Flicker`), non-blocking signal-quality hints, and one-click JSON forensics report export.
+- **Free-GPU Training Pipeline (`python/`)** - PyTorch scripts for training visual and audio models on Kaggle or Google Colab free T4 GPUs and exporting to ONNX (opset 17).
 
 ## Architecture
 
 ```text
 PulseGuard/
-├── index.html                  # Main responsive dashboard UI
+├── index.html                  # Dashboard UI, Scan Tab, Profile selector & raw telemetry
 ├── css/
 │   └── styles.css              # Glassmorphism dark theme & animations
 ├── js/
-│   ├── dsp.js                  # POS rPPG, Radix-2 FFT, Laplacian & ROI anchoring
+│   ├── dsp.js                  # POS rPPG, FFT, flicker, spectral flatness & ROI anchoring
 │   ├── charts.js               # Real-time Chart.js waveform & spectra
-│   └── app.js                  # MediaPipe tracking, Dual-ONNX runtime, EMA & export
+│   └── app.js                  # MediaPipe tracking, Dual-ONNX v2 runtime, fusion & export
 ├── models/
-│   ├── pulseguard_visual.onnx  # Trained MobileNetV3-Large visual model (16.03 MB)
-│   └── pulseguard_audio.onnx   # Trained AudioSpoofCNN audio model (382.9 KB)
+│   ├── pulseguard_visual.onnx  # v2 MobileNetV3-Large visual model (16.03 MB)
+│   └── pulseguard_audio.onnx   # AudioSpoofCNN audio model (382.9 KB)
 ├── python/
 │   ├── requirements.txt        # PyTorch & ONNX export dependencies
 │   ├── train_visual.py         # Visual deepfake classifier -> ONNX
@@ -43,36 +47,26 @@ PulseGuard/
 
 ## Quick Start
 
-### 1. Run Locally (Zero Cost)
-1. Clone or unzip this repository.
-2. Open the folder in **VS Code**.
-3. Start `index.html` with the **Live Server** extension, or run:
-   ```bash
-   python3 -m http.server 8000
-   ```
-4. Visit `http://localhost:8000` in Chrome or Edge.
-5. Switch between **Demo: Authentic**, **Demo: Deepfake**, **Live Camera**, or **Upload Video**.
+### 1. Try the Live Demo (Zero Setup)
+Open https://tanvirahmmedcodes.github.io/PulseGuard/ in Chrome or Edge, then choose:
+- **Demo: Authentic** / **Demo: Deepfake** for instant synthetic signal walkthroughs
+- **Live Camera** for webcam + microphone analysis
+- **Scan Tab** to inspect a playing YouTube, Zoom, or Google Meet tab
+- **Upload Video** to analyze a local video or audio file privately
 
-### 2. Train Custom Deep-Learning Models (Optional - Free GPU)
-1. Upload the `python/` folder to **Kaggle** or **Google Colab** (enable free T4 GPU).
-2. Prepare a public dataset (`Celeb-DF`, `FaceForensics++`, or `ASVspoof`) in `dataset/train/{real,fake}` and `dataset/val/{real,fake}`.
-3. Run:
-   ```bash
-   pip install -r python/requirements.txt
-   python python/train_visual.py
-   python python/train_audio.py
-   ```
-4. Exported models (`pulseguard_visual.onnx`, `pulseguard_audio.onnx`) can be loaded in the browser via `onnxruntime-web`.
+### 2. Run Locally (Zero Cost)
+1. Clone this repository and open it in **VS Code**.
+2. Start `index.html` with **Live Server**, or run `python3 -m http.server 8000`.
+3. Visit `http://localhost:8000` in Chrome or Edge.
 
-## Deployment
-
-- **GitHub Pages** - Pushing to `main` automatically triggers `.github/workflows/deploy.yml`. Enable **Settings -> Pages -> Source: GitHub Actions**.
-- **Vercel** - Import the repository directly; `vercel.json` is pre-configured with clean security headers.
-- **Netlify** - Drag and drop the folder or connect your GitHub repository.
+### 3. Train Custom Models (Optional - Free GPU)
+1. Upload `python/` to **Kaggle** or **Google Colab** (free T4 GPU).
+2. Prepare a dataset in `dataset/train/{real,fake}` and `dataset/val/{real,fake}`.
+3. Run `pip install -r python/requirements.txt`, then `python python/train_visual.py` and `python python/train_audio.py`.
 
 ## Model Benchmark Results
 
-PulseGuard ships with two trained ONNX models (opset 17) running client-side via `onnxruntime-web` (Dual-ONNX runtime):
+PulseGuard ships with two trained ONNX models (opset 17) running client-side via `onnxruntime-web` (Dual-ONNX v2 runtime):
 
 | Modality | Model File | Architecture | Size | Dataset | Best Val Accuracy | Best F1-Score | Best ROC-AUC |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -81,11 +75,20 @@ PulseGuard ships with two trained ONNX models (opset 17) running client-side via
 
 The v2 visual model improves over the initial v1 baseline (`MobileNetV3-Small` on `ciplab/real-and-fake-face-detection`: `96.51%` Acc / `0.9895` AUC) by `+1.21%` accuracy and `+0.0085` ROC-AUC.
 
-> Note: These are held-out validation metrics from their respective public datasets. Real-world cross-dataset evaluation covering unseen vocoders, video/audio compression, and ambient noise is planned as ongoing work.
+> Note: These are held-out validation metrics from their respective public datasets.
 
-## Engineering Transparency
+## Known Limitations & Future Work
 
-The live browser dashboard runs real client-side signal processing (POS rPPG, Radix-2 FFT, 2D Laplacian variance, Web Audio FFT) alongside MediaPipe Face Detection (`blaze_face_short_range`), tight face cropping, EMA smoothing, silent-audio re-weighting, and Dual-ONNX (`Visual + Audio`) inference via `onnxruntime-web` in `camera` and `upload` modes (gracefully falling back to single-model or Heuristic Mode if a model cannot be loaded). Synthetic demo modes remain heuristic so they do not run neural classifiers on cartoon test frames or synthetic audio.
+- **Cross-dataset domain shift**: Public benchmark scores do not guarantee identical accuracy on every unseen face-swap generator, diffusion model, or video platform.
+- **Heavy compression and re-encoding**: Aggressive streaming compression, low bitrate, dim lighting, motion blur, or eyeglasses can weaken both rPPG pulse SNR and spatial texture features.
+- **Unseen TTS and voice vocoders**: New commercial voice-cloning models, heavy background music, or noisy microphones can shift audio Mel-spectrogram distributions; expanding training data across newer vocoders and noisy speech is planned as future work.
+- **Browser audio constraints**: `Scan Tab` audio capture requires sharing a browser tab with audio enabled; when audio is absent or silent, PulseGuard excludes it and relies on Visual + rPPG signals only.
+
+## Deployment
+
+- **GitHub Pages** - Pushing to `main` triggers `.github/workflows/deploy.yml` automatically. Enable **Settings -> Pages -> Source: GitHub Actions**.
+- **Vercel** - Import the repository directly; `vercel.json` configures clean security headers.
+- **Netlify** - Drag and drop the folder or connect your GitHub repository.
 
 ## License
 

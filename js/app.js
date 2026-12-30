@@ -304,7 +304,7 @@ function pushAudioMelFrame(rawFloatDb) {
       power += Math.pow(10, clampedDb / 10) * weights[j];
     }
     const melDb = 10 * Math.log10(Math.max(power, 1e-10));
-    frame[m] = Math.min(1, Math.max(0, (melDb + 80) / 80));
+    frame[m] = melDb;
   }
 
   state.audioMelRing.push(frame);
@@ -321,11 +321,21 @@ async function runAudioOnnxInference() {
     const tensorData = new Float32Array(AUDIO_MEL_BINS * AUDIO_MEL_FRAMES);
     const frameCount = state.audioMelRing.length;
     const offset = AUDIO_MEL_FRAMES - frameCount;
+    let maxDb = -Infinity;
+    for (let t = 0; t < frameCount; t++) {
+      const frame = state.audioMelRing[t];
+      for (let m = 0; m < AUDIO_MEL_BINS; m++) {
+        if (frame[m] > maxDb) maxDb = frame[m];
+      }
+    }
+    if (!Number.isFinite(maxDb)) maxDb = -80;
+
     for (let t = 0; t < frameCount; t++) {
       const frame = state.audioMelRing[t];
       const col = offset + t;
       for (let m = 0; m < AUDIO_MEL_BINS; m++) {
-        tensorData[m * AUDIO_MEL_FRAMES + col] = frame[m];
+        const relDb = frame[m] - maxDb;
+        tensorData[m * AUDIO_MEL_FRAMES + col] = Math.min(1, Math.max(0, (relDb + 80) / 80));
       }
     }
 
@@ -944,7 +954,7 @@ function processFrame(now) {
   const snrDb = 10 * Math.log10(Math.max(peakMag / Math.max(avgBandMag, 1e-6), 0.1));
   const estBpm = Math.round(((peakIdx * SAMPLE_RATE) / WINDOW_SIZE) * 60) || 0;
 
-  let hfEnergy = 0, lfEnergy = 0, totalAudioEnergy = 0;
+  let hfEnergy = 0, lfEnergy = 0, totalAudioEnergy = 0, audioFlatness = 0;
   if (state.analyser && isLiveMode) {
     const rawAudio = new Uint8Array(state.analyser.frequencyBinCount);
     const rawFloatDb = new Float32Array(state.analyser.frequencyBinCount);
@@ -971,6 +981,7 @@ function processFrame(now) {
     } else {
       state.silentAudioFrames = 0;
       state.audioActive = true;
+      audioFlatness = computeSpectralFlatness(rawFloatDb, sr, 300, 7500);
       pushAudioMelFrame(rawFloatDb);
       state.audioOnnxInferFrame++;
       if (state.audioOnnxSession && state.audioOnnxInferFrame % AUDIO_ONNX_INFER_EVERY_N_FRAMES === 0) {
@@ -1000,6 +1011,12 @@ function processFrame(now) {
     : Math.min(100, Math.max(8, ((snrDb - 1.0) / 5.2) * 100));
   let textureScore = Math.min(100, Math.max(10, (lapVar / 90) * 100));
   let audioScore = Math.min(100, Math.max(10, (audioHfRatio / 0.32) * 100));
+  if (isLiveMode && state.audioActive) {
+    const flatnessPenalty = audioFlatness > 0.55
+      ? Math.min(45, (audioFlatness - 0.55) * 100)
+      : (audioFlatness < 0.008 ? 18 : 0);
+    audioScore = Math.min(100, Math.max(10, audioScore - flatnessPenalty));
+  }
 
   const usingOnnx = isLiveMode && state.smoothOnnxRealProb !== null;
   if (usingOnnx) {
@@ -1010,7 +1027,7 @@ function processFrame(now) {
 
   const usingAudioOnnx = isLiveMode && state.audioActive && state.smoothOnnxAudioRealProb !== null;
   if (usingAudioOnnx) {
-    audioScore = Math.min(100, Math.max(1, state.smoothOnnxAudioRealProb * 100));
+    audioScore = Math.min(100, Math.max(1, state.smoothOnnxAudioRealProb * 100 * 0.80 + audioScore * 0.20));
   }
 
   if (state.mode === 'demo-fake') {
@@ -1116,10 +1133,26 @@ function processFrame(now) {
       : 'Borderline confidence across active signals';
   }
 
+  const qualityHints = [];
+  if (isLiveMode) {
+    if (state.faceDetectorStatus === 'loaded' && state.faceDetected && state.trackedFaceNorm) {
+      if (state.trackedFaceNorm.w < 0.14 || state.trackedFaceNorm.h < 0.18) {
+        qualityHints.push('Face too small - move closer');
+      }
+    }
+    if (state.metrics.fps > 0 && state.metrics.fps < 12) {
+      qualityHints.push('Low frame rate (<12 FPS)');
+    }
+    if (state.mode === 'tab' && !state.audioActive) {
+      qualityHints.push('No tab audio shared');
+    }
+  }
+
   const audioSampleRate = (state.audioCtx && isLiveMode) ? state.audioCtx.sampleRate : null;
   state.metrics = {
     bpm: estBpm, snrDb: Number(snrDb.toFixed(1)), laplacianVar: Math.round(lapVar),
     audioHfRatio: state.audioActive || !isLiveMode ? Number(audioHfRatio.toFixed(2)) : 0,
+    audioFlatness: isLiveMode && state.audioActive ? Number(audioFlatness.toFixed(4)) : null,
     rppgScore: Math.round(rppgScore),
     textureScore: Math.round(textureScore),
     audioScore: state.audioActive || !isLiveMode ? Math.round(audioScore) : null,
@@ -1134,6 +1167,7 @@ function processFrame(now) {
     audioSampleRate,
     faceTracked: !isLiveMode || state.faceDetectorStatus !== 'loaded' || state.faceDetected,
     audioActive: state.audioActive || !isLiveMode,
+    qualityHints,
     redFlags,
     verdictReason,
     weights: { rppg: Math.round(wRppg * 100), visual: Math.round(wVisual * 100), audio: Math.round(wAudio * 100) }
@@ -1193,10 +1227,20 @@ function updateUI(displayMags) {
   const telAud = document.getElementById('tel-aud-raw');
   const telSnr = document.getElementById('tel-rppg-snr');
   const telFlk = document.getElementById('tel-flicker');
+  const hintEl = document.getElementById('signal-quality-hint');
   if (telVis) telVis.textContent = m.rawVisProb !== null ? `${Math.round(m.rawVisProb * 100)}%` : 'N/A';
   if (telAud) telAud.textContent = m.rawAudProb !== null ? `${Math.round(m.rawAudProb * 100)}%` : 'N/A';
   if (telSnr) telSnr.textContent = `${m.snrDb.toFixed(1)} dB`;
   if (telFlk) telFlk.textContent = `${m.flickerIndex || 0}`;
+  if (hintEl) {
+    if (isLiveMode && m.qualityHints && m.qualityHints.length > 0) {
+      hintEl.textContent = `Hint: ${m.qualityHints.join(' | ')}`;
+      hintEl.className = 'text-[11px] text-amber-300/85 mt-1';
+    } else {
+      hintEl.textContent = '';
+      hintEl.className = 'hidden text-[11px] text-amber-300/85 mt-1';
+    }
+  }
 
   const prof = getActiveProfile();
   const bar = document.getElementById('trust-bar');
