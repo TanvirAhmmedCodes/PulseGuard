@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PulseGuard - Real-Time Multi-Modal Deepfake Firewall</title>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="css/styles.css" />
+</head>
+<body class="min-h-screen antialiased selection:bg-cyan-500/30 selection:text-cyan-200">
+  <div id="toast-container" class="fixed top-4 right-4 z-50 flex flex-col gap-2 max-w-sm pointer-events-none"></div>
+
+  <header class="sticky top-0 z-40 border-b border-slate-800/80 bg-slate-950/90 backdrop-blur-md">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-cyan-500 to-emerald-500 flex items-center justify-center shadow-lg shadow-cyan-500/20">
+          <i data-lucide="shield-check" class="w-5 h-5 text-slate-950 stroke-[2.5]"></i>
+        </div>
+        <div>
+          <h1 class="text-lg font-extrabold tracking-tight text-white flex items-center gap-2">
+            PulseGuard
+            <span class="text-[11px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">Edge v1.0</span>
+          </h1>
+          <p class="text-xs text-slate-400 hidden sm:block">Real-Time Multi-Modal Deepfake Firewall &bull; rPPG &amp; Frequency-Domain Forensics</p>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2 sm:gap-3">
+        <div id="status-badge" class="flex items-center gap-2 px-3 py-1.5 rounded-full bg-slate-900 border border-slate-700 text-xs font-medium text-slate-300">
+          <span id="status-dot" class="w-2 h-2 rounded-full bg-emerald-400 pulse-ring"></span>
+          <span id="status-text">Ready &bull; Demo Active</span>
+        </div>
+        <button id="btn-export" class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-semibold text-slate-200 transition">
+          <i data-lucide="download" class="w-3.5 h-3.5"></i>
+          <span>Export Report</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-7xl mx-auto px-4 sm:px-6 py-5 space-y-5">
+    <section class="glass-card rounded-2xl p-3 sm:p-4 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex flex-wrap items-center gap-2" role="group" aria-label="Input Source Mode">
+        <button data-mode="demo-real" class="mode-btn px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition flex items-center gap-1.5 bg-cyan-500 text-slate-950 shadow-md shadow-cyan-500/20">
+          <i data-lucide="heart-pulse" class="w-4 h-4"></i>
+          Demo: Authentic
+        </button>
+        <button data-mode="demo-fake" class="mode-btn px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition flex items-center gap-1.5 bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-slate-700">
+          <i data-lucide="alert-triangle" class="w-4 h-4"></i>
+          Demo: Deepfake
+        </button>
+        <button data-mode="camera" class="mode-btn px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition flex items-center gap-1.5 bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-slate-700">
+          <i data-lucide="camera" class="w-4 h-4"></i>
+          Live Camera
+        </button>
+        <label class="cursor-pointer px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition flex items-center gap-1.5 bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-slate-700">
+          <i data-lucide="upload" class="w-4 h-4"></i>
+          <span>Upload Video</span>
+          <input id="file-upload" type="file" accept="video/*,audio/*" class="hidden" />
+        </label>
+      </div>
+
+      <div class="flex items-center gap-2">
+        <button id="btn-toggle-run" class="px-4 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-emerald-500 hover:bg-emerald-400 text-slate-950 transition flex items-center gap-1.5">
+          <i data-lucide="pause" class="w-4 h-4"></i>
+          <span>Pause</span>
+        </button>
+        <button id="btn-reset" class="px-3 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition flex items-center gap-1.5">
+          <i data-lucide="rotate-ccw" class="w-4 h-4"></i>
+          <span class="hidden sm:inline">Reset</span>
+        </button>
+      </div>
+    </section>
+
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+      <div class="lg:col-span-7 space-y-5">
+        <div class="glass-card rounded-2xl overflow-hidden">
+          <div class="px-4 py-3 border-b border-slate-800/80 flex items-center justify-between">
+            <div class="flex items-center gap-2 text-sm font-semibold text-white">
+              <i data-lucide="scan-face" class="w-4 h-4 text-cyan-400"></i>
+              <span id="viewport-title">Visual Stream &amp; ROI Extraction</span>
+            </div>
+            <div class="flex items-center gap-3 text-xs text-slate-400">
+              <label class="flex items-center gap-1.5 cursor-pointer select-none">
+                <input id="chk-roi" type="checkbox" checked class="rounded border-slate-600 bg-slate-800 text-cyan-400 focus:ring-cyan-500" />
+                <span>Show ROI</span>
+              </label>
+              <span id="fps-counter" class="font-mono-tech text-cyan-300">-- FPS</span>
+            </div>
+          </div>
+
+          <div class="relative bg-slate-950 aspect-video w-full flex items-center justify-center overflow-hidden">
+            <video id="video-input" playsinline muted class="hidden w-full h-full object-cover"></video>
+            <canvas id="display-canvas" width="640" height="360" class="w-full h-full object-contain"></canvas>
+            <canvas id="proc-canvas" width="160" height="90" class="hidden"></canvas>
+            <div id="scan-bar" class="scan-line"></div>
+
+            <div class="absolute bottom-3 left-3 flex flex-wrap items-center gap-2 pointer-events-none">
+              <span id="overlay-source" class="px-2.5 py-1 rounded-md bg-slate-950/80 border border-slate-700/80 text-[11px] font-mono-tech text-slate-200">
+                MODE: DEMO-AUTHENTIC
+              </span>
+              <span id="overlay-bpm" class="px-2.5 py-1 rounded-md bg-slate-950/80 border border-cyan-500/40 text-[11px] font-mono-tech text-cyan-300">
+                HR: -- BPM
+              </span>
+            </div>
+          </div>
+
+          <div class="px-4 py-3 border-t border-slate-800/80 bg-slate-900/50 grid grid-cols-1 sm:grid-cols-2 gap-4 items-center">
+            <div>
+              <div class="flex justify-between text-xs mb-1">
+                <span class="text-slate-400">Detection Sensitivity</span>
+                <span id="sens-val" class="font-mono-tech text-cyan-300">1.0x</span>
+              </div>
+              <input id="slider-sensitivity" type="range" min="0.6" max="1.6" step="0.1" value="1.0" class="w-full h-1.5 bg-slate-700 rounded-lg cursor-pointer" />
+            </div>
+            <div class="flex items-center justify-between sm:justify-end gap-2">
+              <span class="text-xs text-slate-400">ROI Preset:</span>
+              <select id="roi-preset" class="bg-slate-800 border border-slate-700 text-slate-200 text-xs rounded-lg px-2.5 py-1.5 focus:outline-none focus:border-cyan-500">
+                <option value="standard">Forehead + Cheeks</option>
+                <option value="forehead">Forehead Focus</option>
+                <option value="center">Center Face Box</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div class="glass-card rounded-2xl p-4">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div>
+              <h2 class="text-sm font-semibold text-white flex items-center gap-2">
+                <i data-lucide="activity" class="w-4 h-4 text-emerald-400"></i>
+                Filtered rPPG Blood-Volume Pulse (0.7-3.0 Hz)
+              </h2>
+              <p class="text-[11px] text-slate-400">Extracted live from POS skin-color chromaticity signal</p>
+            </div>
+            <span id="rppg-snr-badge" class="font-mono-tech text-xs px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+              SNR: -- dB
+            </span>
+          </div>
+          <div class="relative h-44 w-full">
+            <canvas id="rppg-chart"></canvas>
+          </div>
+        </div>
+      </div>
+
+      <div class="lg:col-span-5 space-y-5">
+        <div id="verdict-card" class="glass-card rounded-2xl p-5 border-l-4 border-l-emerald-500 transition-colors">
+          <div class="flex items-start justify-between gap-3">
+            <div>
+              <p class="text-[11px] uppercase tracking-widest font-semibold text-slate-400">Fused Authenticity Verdict</p>
+              <h2 id="verdict-label" class="text-2xl font-extrabold tracking-tight text-emerald-400 mt-0.5">
+                AUTHENTIC
+              </h2>
+              <p id="verdict-desc" class="text-xs text-slate-300 mt-1">
+                Consistent physiological pulse &amp; natural spectral profile detected.
+              </p>
+            </div>
+            <div class="text-right shrink-0">
+              <div id="trust-score" class="text-4xl font-extrabold font-mono-tech text-white leading-none">88%</div>
+              <div class="text-[11px] text-slate-400 mt-1">Trust Score</div>
+            </div>
+          </div>
+
+          <div class="mt-4">
+            <div class="h-2.5 w-full bg-slate-800 rounded-full overflow-hidden">
+              <div id="trust-bar" class="h-full bg-gradient-to-r from-emerald-500 to-cyan-400 rounded-full transition-all duration-300" style="width: 88%"></div>
+            </div>
+            <div class="flex justify-between text-[10px] font-mono-tech text-slate-500 mt-1">
+              <span>0% DEEPFAKE RISK</span>
+              <span>50%</span>
+              <span>100% VERIFIED</span>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-3 gap-2.5 mt-4 pt-4 border-t border-slate-800/80">
+            <div class="bg-slate-900/70 rounded-xl p-2.5 border border-slate-800">
+              <div class="text-[10px] uppercase tracking-wide text-slate-400">Est. Pulse</div>
+              <div id="kpi-bpm" class="text-lg font-bold font-mono-tech text-cyan-300 mt-0.5">--</div>
+              <div class="text-[10px] text-slate-500">BPM (FFT Peak)</div>
+            </div>
+            <div class="bg-slate-900/70 rounded-xl p-2.5 border border-slate-800">
+              <div class="text-[10px] uppercase tracking-wide text-slate-400">Texture</div>
+              <div id="kpi-artifact" class="text-lg font-bold font-mono-tech text-emerald-300 mt-0.5">--</div>
+              <div class="text-[10px] text-slate-500">Laplacian Var</div>
+            </div>
+            <div class="bg-slate-900/70 rounded-xl p-2.5 border border-slate-800">
+              <div class="text-[10px] uppercase tracking-wide text-slate-400">Audio HF</div>
+              <div id="kpi-audio" class="text-lg font-bold font-mono-tech text-amber-300 mt-0.5">--</div>
+              <div class="text-[10px] text-slate-500">Cutoff Ratio</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="glass-card rounded-2xl p-4">
+          <div class="flex items-center justify-between mb-3">
+            <div>
+              <h2 class="text-sm font-semibold text-white flex items-center gap-2">
+                <i data-lucide="waves" class="w-4 h-4 text-cyan-400"></i>
+                Pulse Power Spectrum (FFT)
+              </h2>
+              <p class="text-[11px] text-slate-400">Real humans show a sharp peak between 50-120 BPM</p>
+            </div>
+          </div>
+          <div class="relative h-40 w-full">
+            <canvas id="fft-chart"></canvas>
+          </div>
+        </div>
+
+        <div class="glass-card rounded-2xl p-4">
+          <div class="flex items-center justify-between mb-3">
+            <div>
+              <h2 class="text-sm font-semibold text-white flex items-center gap-2">
+                <i data-lucide="audio-waveform" class="w-4 h-4 text-violet-400"></i>
+                Audio Vocoder Spectrum (0-12 kHz)
+              </h2>
+              <p class="text-[11px] text-slate-400">Detects unnatural high-frequency cutoffs &amp; flat vocoder bands</p>
+            </div>
+            <span id="audio-status" class="font-mono-tech text-[11px] px-2 py-0.5 rounded-md bg-slate-800 text-slate-300 border border-slate-700">
+              Simulated
+            </span>
+          </div>
+          <div class="relative h-32 w-full">
+            <canvas id="audio-chart"></canvas>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <section class="glass-card rounded-2xl p-4 sm:p-5">
+      <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+        <h3 class="text-sm font-semibold text-white flex items-center gap-2">
+          <i data-lucide="cpu" class="w-4 h-4 text-cyan-400"></i>
+          Real-Time Forensic Signal Breakdown &amp; Architecture Status
+        </h3>
+        <span class="text-[11px] px-2.5 py-0.5 rounded-full bg-amber-500/10 text-amber-300 border border-amber-500/30">
+          Heuristic Signal Engine &bull; ONNX Plug-in Ready
+        </span>
+      </div>
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs text-slate-300">
+        <div class="bg-slate-900/60 rounded-xl p-3 border border-slate-800">
+          <div class="flex justify-between font-semibold text-white mb-1">
+            <span>1. rPPG Pulse Score (45%)</span>
+            <span id="factor-rppg" class="font-mono-tech text-emerald-400">--%</span>
+          </div>
+          <p class="text-slate-400 leading-relaxed">Uses POS projection on forehead &amp; cheek ROIs + Radix-2 FFT to measure cardiac periodicity SNR.</p>
+        </div>
+        <div class="bg-slate-900/60 rounded-xl p-3 border border-slate-800">
+          <div class="flex justify-between font-semibold text-white mb-1">
+            <span>2. Spatial Texture Score (30%)</span>
+            <span id="factor-texture" class="font-mono-tech text-cyan-400">--%</span>
+          </div>
+          <p class="text-slate-400 leading-relaxed">Computes 2D Laplacian variance over facial pixels to spot GAN/diffusion over-smoothing and blending edges.</p>
+        </div>
+        <div class="bg-slate-900/60 rounded-xl p-3 border border-slate-800">
+          <div class="flex justify-between font-semibold text-white mb-1">
+            <span>3. Audio Spectral Score (25%)</span>
+            <span id="factor-audio" class="font-mono-tech text-violet-400">--%</span>
+          </div>
+          <p class="text-slate-400 leading-relaxed">Analyzes high-frequency energy decay above 6 kHz to flag AI voice-cloning vocoder artifacts.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="js/dsp.js"></script>
+  <script src="js/charts.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
