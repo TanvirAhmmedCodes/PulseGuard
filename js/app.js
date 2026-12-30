@@ -5,6 +5,13 @@ const ONNX_MEAN = [0.485, 0.456, 0.406];
 const ONNX_STD = [0.229, 0.224, 0.225];
 const ONNX_INFER_EVERY_N_FRAMES = 5;
 
+const AUDIO_ONNX_MODEL_URL = 'models/pulseguard_audio.onnx';
+const AUDIO_MEL_BINS = 64;
+const AUDIO_MEL_FRAMES = 128;
+const AUDIO_ONNX_MIN_FRAMES = 32;
+const AUDIO_ONNX_INFER_EVERY_N_FRAMES = 25;
+const ORT_WASM_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
+
 const MEDIAPIPE_WASM_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm';
 const MEDIAPIPE_FACE_MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite';
 const FACE_DETECT_EVERY_N_FRAMES = 2;
@@ -33,6 +40,15 @@ const state = {
   onnxInferFrame: 0,
   onnxRealProb: null,
   onnxFakeProb: null,
+  audioOnnxSession: null,
+  audioOnnxStatus: 'idle',
+  audioOnnxBusy: false,
+  audioOnnxInferFrame: 0,
+  onnxAudioRealProb: null,
+  onnxAudioFakeProb: null,
+  smoothOnnxAudioRealProb: null,
+  audioMelRing: [],
+  melMapCache: null,
   faceDetector: null,
   faceDetectorStatus: 'idle',
   faceDetectFrame: 0,
@@ -56,7 +72,7 @@ const state = {
   metrics: {
     bpm: 74, snrDb: 4.8, laplacianVar: 1900, audioHfRatio: 0.50,
     rppgScore: 90, textureScore: 88, audioScore: 85, trustScore: 88, fps: 30,
-    onnxRealProb: null, faceTracked: true, audioActive: true
+    onnxRealProb: null, onnxAudioRealProb: null, faceTracked: true, audioActive: true
   },
   sessionLog: [],
   frameCount: 0,
@@ -88,29 +104,154 @@ function updateArchStatusBadge(text, variant = 'amber') {
   badge.textContent = text;
 }
 
+function refreshArchStatusBadge() {
+  const hasVisual = state.onnxStatus === 'loaded';
+  const hasAudio = state.audioOnnxStatus === 'loaded';
+  if (hasVisual && hasAudio) {
+    updateArchStatusBadge('Dual-ONNX Loaded', 'emerald');
+  } else if (hasVisual) {
+    updateArchStatusBadge('Visual ONNX Loaded', 'emerald');
+  } else if (hasAudio) {
+    updateArchStatusBadge('Audio ONNX Loaded', 'cyan');
+  } else {
+    updateArchStatusBadge('Heuristic Mode', 'amber');
+  }
+}
+
 async function loadOnnxModel() {
   if (state.onnxSession || state.onnxStatus === 'loading' || state.onnxStatus === 'fallback') return;
   if (typeof ort === 'undefined') {
     state.onnxStatus = 'fallback';
-    updateArchStatusBadge('Heuristic Mode', 'amber');
+    refreshArchStatusBadge();
     return;
   }
   state.onnxStatus = 'loading';
   try {
     if (ort.env && ort.env.wasm) {
-      ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
+      ort.env.wasm.wasmPaths = ORT_WASM_CDN;
     }
     state.onnxSession = await ort.InferenceSession.create(ONNX_MODEL_URL, {
       executionProviders: ['wasm']
     });
     state.onnxStatus = 'loaded';
-    updateArchStatusBadge('ONNX Model Loaded', 'emerald');
+    refreshArchStatusBadge();
     showToast('MobileNetV3 visual ONNX model loaded locally.', 'success');
   } catch (err) {
-    console.warn('PulseGuard ONNX load failed, falling back to Heuristic Mode:', err);
+    console.warn('PulseGuard visual ONNX load failed, using fallback:', err);
     state.onnxSession = null;
     state.onnxStatus = 'fallback';
-    updateArchStatusBadge('Heuristic Mode', 'amber');
+    refreshArchStatusBadge();
+  }
+}
+
+async function loadAudioOnnxModel() {
+  if (state.audioOnnxSession || state.audioOnnxStatus === 'loading' || state.audioOnnxStatus === 'fallback') return;
+  if (typeof ort === 'undefined') {
+    state.audioOnnxStatus = 'fallback';
+    refreshArchStatusBadge();
+    return;
+  }
+  state.audioOnnxStatus = 'loading';
+  try {
+    if (ort.env && ort.env.wasm) {
+      ort.env.wasm.wasmPaths = ORT_WASM_CDN;
+    }
+    state.audioOnnxSession = await ort.InferenceSession.create(AUDIO_ONNX_MODEL_URL, {
+      executionProviders: ['wasm']
+    });
+    state.audioOnnxStatus = 'loaded';
+    refreshArchStatusBadge();
+    showToast('Audio spoof ONNX model loaded locally.', 'success');
+  } catch (err) {
+    console.warn('PulseGuard audio ONNX load failed, using Web Audio heuristic:', err);
+    state.audioOnnxSession = null;
+    state.audioOnnxStatus = 'fallback';
+    refreshArchStatusBadge();
+  }
+}
+
+function hzToMel(hz) {
+  return 2595 * Math.log10(1 + hz / 700);
+}
+
+function melToHz(mel) {
+  return 700 * (Math.pow(10, mel / 2595) - 1);
+}
+
+function getMelMap(numFftBins, sampleRate) {
+  const key = `${numFftBins}_${sampleRate}`;
+  if (state.melMapCache && state.melMapCache.key === key) return state.melMapCache.ranges;
+
+  const fMax = Math.min(8000, sampleRate * 0.5);
+  const melMin = hzToMel(0);
+  const melMax = hzToMel(fMax);
+  const ranges = new Array(AUDIO_MEL_BINS);
+  for (let m = 0; m < AUDIO_MEL_BINS; m++) {
+    const fLow = melToHz(melMin + ((melMax - melMin) * m) / (AUDIO_MEL_BINS + 1));
+    const fHigh = melToHz(melMin + ((melMax - melMin) * (m + 2)) / (AUDIO_MEL_BINS + 1));
+    const iStart = Math.max(0, Math.min(numFftBins - 1, Math.floor((fLow / (sampleRate * 0.5)) * numFftBins)));
+    const iEnd = Math.max(iStart, Math.min(numFftBins - 1, Math.ceil((fHigh / (sampleRate * 0.5)) * numFftBins)));
+    ranges[m] = [iStart, iEnd];
+  }
+  state.melMapCache = { key, ranges };
+  return ranges;
+}
+
+function pushAudioMelFrame(rawAudio) {
+  const sr = (state.audioCtx && state.audioCtx.sampleRate) ? state.audioCtx.sampleRate : 44100;
+  const ranges = getMelMap(rawAudio.length, sr);
+  const frame = new Float32Array(AUDIO_MEL_BINS);
+  const logDenom = Math.log1p(255);
+
+  for (let m = 0; m < AUDIO_MEL_BINS; m++) {
+    const [start, end] = ranges[m];
+    let sum = 0;
+    let count = 0;
+    for (let i = start; i <= end; i++) {
+      sum += rawAudio[i] || 0;
+      count++;
+    }
+    const meanVal = count > 0 ? sum / count : 0;
+    frame[m] = Math.min(1, Math.max(0, Math.log1p(meanVal) / logDenom));
+  }
+
+  state.audioMelRing.push(frame);
+  if (state.audioMelRing.length > AUDIO_MEL_FRAMES) state.audioMelRing.shift();
+}
+
+async function runAudioOnnxInference() {
+  if (!state.audioOnnxSession || state.audioOnnxBusy) return;
+  if (state.mode !== 'camera' && state.mode !== 'upload') return;
+  if (!state.audioActive || state.audioMelRing.length < AUDIO_ONNX_MIN_FRAMES) return;
+
+  state.audioOnnxBusy = true;
+  try {
+    const tensorData = new Float32Array(AUDIO_MEL_BINS * AUDIO_MEL_FRAMES);
+    const frameCount = state.audioMelRing.length;
+    const offset = AUDIO_MEL_FRAMES - frameCount;
+    for (let t = 0; t < frameCount; t++) {
+      const frame = state.audioMelRing[t];
+      const col = offset + t;
+      for (let m = 0; m < AUDIO_MEL_BINS; m++) {
+        tensorData[m * AUDIO_MEL_FRAMES + col] = frame[m];
+      }
+    }
+
+    const inputTensor = new ort.Tensor('float32', tensorData, [1, 1, AUDIO_MEL_BINS, AUDIO_MEL_FRAMES]);
+    const inputName = (state.audioOnnxSession.inputNames && state.audioOnnxSession.inputNames[0]) || 'mel_spec';
+    const outputName = (state.audioOnnxSession.outputNames && state.audioOnnxSession.outputNames[0]) || 'logits';
+    const results = await state.audioOnnxSession.run({ [inputName]: inputTensor });
+    const out = results[outputName];
+    if (out && out.data && out.data.length >= 2) {
+      const [fakeProb, realProb] = softmax2(out.data);
+      state.onnxAudioFakeProb = fakeProb;
+      state.onnxAudioRealProb = realProb;
+      state.smoothOnnxAudioRealProb = emaSmooth(state.smoothOnnxAudioRealProb, realProb, EMA_ALPHA);
+    }
+  } catch (err) {
+    console.warn('PulseGuard audio ONNX inference error:', err);
+  } finally {
+    state.audioOnnxBusy = false;
   }
 }
 
@@ -436,6 +577,11 @@ function resetBuffers() {
   state.onnxInferFrame = 0;
   state.onnxRealProb = null;
   state.onnxFakeProb = null;
+  state.audioOnnxInferFrame = 0;
+  state.onnxAudioRealProb = null;
+  state.onnxAudioFakeProb = null;
+  state.smoothOnnxAudioRealProb = null;
+  state.audioMelRing = [];
   state.faceDetectFrame = 0;
   state.rawFaceNorm = null;
   state.trackedFaceNorm = null;
@@ -653,6 +799,11 @@ function processFrame(now) {
     } else {
       state.silentAudioFrames = 0;
       state.audioActive = true;
+      pushAudioMelFrame(rawAudio);
+      state.audioOnnxInferFrame++;
+      if (state.audioOnnxSession && state.audioOnnxInferFrame % AUDIO_ONNX_INFER_EVERY_N_FRAMES === 0) {
+        runAudioOnnxInference();
+      }
     }
   } else if (isLiveMode) {
     state.audioActive = false;
@@ -681,6 +832,11 @@ function processFrame(now) {
   const usingOnnx = isLiveMode && state.smoothOnnxRealProb !== null;
   if (usingOnnx) {
     textureScore = Math.min(100, Math.max(1, state.smoothOnnxRealProb * 100));
+  }
+
+  const usingAudioOnnx = isLiveMode && state.audioActive && state.smoothOnnxAudioRealProb !== null;
+  if (usingAudioOnnx) {
+    audioScore = Math.min(100, Math.max(1, state.smoothOnnxAudioRealProb * 100));
   }
 
   if (state.mode === 'demo-fake') {
@@ -722,6 +878,7 @@ function processFrame(now) {
     audioScore: state.audioActive || !isLiveMode ? Math.round(audioScore) : null,
     trustScore, fps: state.metrics.fps,
     onnxRealProb: usingOnnx ? Number(state.smoothOnnxRealProb.toFixed(4)) : null,
+    onnxAudioRealProb: usingAudioOnnx ? Number(state.smoothOnnxAudioRealProb.toFixed(4)) : null,
     faceTracked: !isLiveMode || state.faceDetectorStatus !== 'loaded' || state.faceDetected,
     audioActive: state.audioActive || !isLiveMode,
     weights: { rppg: Math.round(wRppg * 100), visual: Math.round(wVisual * 100), audio: Math.round(wAudio * 100) }
@@ -757,9 +914,11 @@ function updateUI(displayMags) {
     if (vLabel) vLabel.textContent = m.onnxRealProb !== null
       ? `2. Visual ONNX Score (${m.weights.visual}%)`
       : `2. Spatial Texture Score (${m.weights.visual}%)`;
-    if (aLabel) aLabel.textContent = m.audioActive
-      ? `3. Audio Spectral Score (${m.weights.audio}%)`
-      : '3. Audio Spectral Score (Excluded)';
+    if (aLabel) aLabel.textContent = !m.audioActive
+      ? '3. Audio Spectral Score (Excluded)'
+      : (m.onnxAudioRealProb !== null
+        ? `3. Audio ONNX Score (${m.weights.audio}%)`
+        : `3. Audio Spectral Score (${m.weights.audio}%)`);
   }
 
   if (isLiveMode) {
@@ -866,5 +1025,5 @@ window.addEventListener('load', () => {
   if (window.lucide) lucide.createIcons();
   setMode('demo-real');
   requestAnimationFrame(processFrame);
-  setTimeout(() => { loadOnnxModel(); loadFaceDetector(); }, 0);
+  setTimeout(() => { loadOnnxModel(); loadAudioOnnxModel(); loadFaceDetector(); }, 0);
 });

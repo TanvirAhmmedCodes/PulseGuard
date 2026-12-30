@@ -5,6 +5,7 @@ __pycache__/
 *.pth
 *.onnx
 !models/pulseguard_visual.onnx
+!models/pulseguard_audio.onnx
 .venv/
 venv/
 
