@@ -67,9 +67,20 @@ PulseGuard/
 - **Vercel** - Import the repository directly; `vercel.json` is pre-configured with clean security headers.
 - **Netlify** - Drag and drop the folder or connect your GitHub repository.
 
+## Model Benchmark Results
+
+The browser app ships with a trained `MobileNetV3-Small` visual deepfake classifier fine-tuned on `ciplab/real-and-fake-face-detection`:
+
+| Metric | Value | Notes |
+| --- | --- | --- |
+| Best Validation Accuracy | `96.51%` | Epoch 10 |
+| Best F1-Score | `96.73%` | Epoch 10 |
+| Best ROC-AUC | `0.9895` | Epoch 9 (`0.9893` at Epoch 10) |
+| Export Format | `ONNX (opset 17)` | Client-side via `onnxruntime-web` |
+
 ## Engineering Transparency
 
-The live browser dashboard runs real client-side signal processing (POS rPPG, Radix-2 FFT, 2D Laplacian variance, Web Audio FFT) with heuristic fusion weights for zero-latency demonstration. For benchmarked competition submissions, plug in the trained `.onnx` models from `python/` and report Accuracy, F1-score, AUC, and inference latency.
+The live browser dashboard runs real client-side signal processing (POS rPPG, Radix-2 FFT, 2D Laplacian variance, Web Audio FFT) and upgrades the visual authenticity score in `camera` and `upload` modes with `models/pulseguard_visual.onnx` via `onnxruntime-web` (falling back gracefully to Heuristic Mode if unavailable). Synthetic demo modes remain heuristic so they do not run neural face classification on cartoon test frames.
 
 ## License
 

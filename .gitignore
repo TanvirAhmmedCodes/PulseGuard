@@ -4,6 +4,7 @@ __pycache__/
 *.pt
 *.pth
 *.onnx
+!models/pulseguard_visual.onnx
 .venv/
 venv/
 

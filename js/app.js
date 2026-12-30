@@ -1,4 +1,10 @@
 // PulseGuard Main App Controller - Stream Lifecycle, Rendering & Forensics UI
+const ONNX_MODEL_URL = 'models/pulseguard_visual.onnx';
+const ONNX_INPUT_SIZE = 224;
+const ONNX_MEAN = [0.485, 0.456, 0.406];
+const ONNX_STD = [0.229, 0.224, 0.225];
+const ONNX_INFER_EVERY_N_FRAMES = 5;
+
 const state = {
   mode: 'demo-real',
   running: true,
@@ -10,6 +16,12 @@ const state = {
   analyser: null,
   audioSource: null,
   mediaElSource: null,
+  onnxSession: null,
+  onnxStatus: 'idle',
+  onnxBusy: false,
+  onnxInferFrame: 0,
+  onnxRealProb: null,
+  onnxFakeProb: null,
   rawR: [],
   rawG: [],
   rawB: [],
@@ -17,7 +29,8 @@ const state = {
   audioSpec: new Array(AUDIO_BINS).fill(0),
   metrics: {
     bpm: 74, snrDb: 4.8, laplacianVar: 1900, audioHfRatio: 0.50,
-    rppgScore: 90, textureScore: 88, audioScore: 85, trustScore: 88, fps: 30
+    rppgScore: 90, textureScore: 88, audioScore: 85, trustScore: 88, fps: 30,
+    onnxRealProb: null
   },
   sessionLog: [],
   frameCount: 0,
@@ -32,6 +45,102 @@ const displayCanvas = document.getElementById('display-canvas');
 const displayCtx = displayCanvas.getContext('2d');
 const procCanvas = document.getElementById('proc-canvas');
 const procCtx = procCanvas.getContext('2d', { willReadFrequently: true });
+const onnxCanvas = document.createElement('canvas');
+onnxCanvas.width = ONNX_INPUT_SIZE;
+onnxCanvas.height = ONNX_INPUT_SIZE;
+const onnxCtx = onnxCanvas.getContext('2d', { willReadFrequently: true });
+
+function updateArchStatusBadge(text, variant = 'amber') {
+  const badge = document.getElementById('arch-status-badge');
+  if (!badge) return;
+  const styles = {
+    emerald: 'text-[11px] px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30',
+    cyan: 'text-[11px] px-2.5 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30',
+    amber: 'text-[11px] px-2.5 py-0.5 rounded-full bg-amber-500/10 text-amber-300 border border-amber-500/30'
+  };
+  badge.className = styles[variant] || styles.amber;
+  badge.textContent = text;
+}
+
+async function loadOnnxModel() {
+  if (state.onnxSession || state.onnxStatus === 'loading' || state.onnxStatus === 'fallback') return;
+  if (typeof ort === 'undefined') {
+    state.onnxStatus = 'fallback';
+    updateArchStatusBadge('Heuristic Mode', 'amber');
+    return;
+  }
+  state.onnxStatus = 'loading';
+  try {
+    if (ort.env && ort.env.wasm) {
+      ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
+    }
+    state.onnxSession = await ort.InferenceSession.create(ONNX_MODEL_URL, {
+      executionProviders: ['wasm']
+    });
+    state.onnxStatus = 'loaded';
+    updateArchStatusBadge('ONNX Model Loaded', 'emerald');
+    showToast('MobileNetV3 visual ONNX model loaded locally.', 'success');
+  } catch (err) {
+    console.warn('PulseGuard ONNX load failed, falling back to Heuristic Mode:', err);
+    state.onnxSession = null;
+    state.onnxStatus = 'fallback';
+    updateArchStatusBadge('Heuristic Mode', 'amber');
+  }
+}
+
+function softmax2(logits) {
+  const l0 = Number(logits[0]) || 0;
+  const l1 = Number(logits[1]) || 0;
+  const maxVal = Math.max(l0, l1);
+  const e0 = Math.exp(l0 - maxVal);
+  const e1 = Math.exp(l1 - maxVal);
+  const sum = e0 + e1;
+  return [e0 / sum, e1 / sum];
+}
+
+function preprocessVideoForOnnx(video) {
+  const sw = video.videoWidth;
+  const sh = video.videoHeight;
+  const side = Math.min(sw, sh) * 0.85;
+  const sx = (sw - side) * 0.5;
+  const sy = (sh - side) * 0.5;
+  onnxCtx.drawImage(video, sx, sy, side, side, 0, 0, ONNX_INPUT_SIZE, ONNX_INPUT_SIZE);
+  const rgba = onnxCtx.getImageData(0, 0, ONNX_INPUT_SIZE, ONNX_INPUT_SIZE).data;
+  const area = ONNX_INPUT_SIZE * ONNX_INPUT_SIZE;
+  const tensorData = new Float32Array(3 * area);
+  for (let i = 0; i < area; i++) {
+    const p = i * 4;
+    tensorData[i] = (rgba[p] / 255 - ONNX_MEAN[0]) / ONNX_STD[0];
+    tensorData[area + i] = (rgba[p + 1] / 255 - ONNX_MEAN[1]) / ONNX_STD[1];
+    tensorData[2 * area + i] = (rgba[p + 2] / 255 - ONNX_MEAN[2]) / ONNX_STD[2];
+  }
+  return tensorData;
+}
+
+async function runOnnxInference() {
+  if (!state.onnxSession || state.onnxBusy) return;
+  if (state.mode !== 'camera' && state.mode !== 'upload') return;
+  if (videoEl.readyState < 2 || !videoEl.videoWidth || !videoEl.videoHeight) return;
+
+  state.onnxBusy = true;
+  try {
+    const inputData = preprocessVideoForOnnx(videoEl);
+    const inputTensor = new ort.Tensor('float32', inputData, [1, 3, ONNX_INPUT_SIZE, ONNX_INPUT_SIZE]);
+    const inputName = (state.onnxSession.inputNames && state.onnxSession.inputNames[0]) || 'input';
+    const outputName = (state.onnxSession.outputNames && state.onnxSession.outputNames[0]) || 'logits';
+    const results = await state.onnxSession.run({ [inputName]: inputTensor });
+    const out = results[outputName];
+    if (out && out.data && out.data.length >= 2) {
+      const [fakeProb, realProb] = softmax2(out.data);
+      state.onnxFakeProb = fakeProb;
+      state.onnxRealProb = realProb;
+    }
+  } catch (err) {
+    console.warn('PulseGuard ONNX inference error:', err);
+  } finally {
+    state.onnxBusy = false;
+  }
+}
 
 function showToast(msg, type = 'info') {
   const container = document.getElementById('toast-container');
@@ -155,6 +264,9 @@ function resetBuffers() {
   state.pulseBuf = new Array(WINDOW_SIZE).fill(0);
   state.sessionLog = [];
   state.demoTime = 0;
+  state.onnxInferFrame = 0;
+  state.onnxRealProb = null;
+  state.onnxFakeProb = null;
 }
 
 function prewarmDemoBuffer(isDeepfake) {
@@ -284,6 +396,10 @@ function processFrame(now) {
   } else if ((state.mode === 'camera' || state.mode === 'upload') && videoEl.readyState >= 2) {
     displayCtx.drawImage(videoEl, 0, 0, dw, dh);
     procCtx.drawImage(videoEl, 0, 0, pw, ph);
+    state.onnxInferFrame++;
+    if (state.onnxSession && state.onnxInferFrame % ONNX_INFER_EVERY_N_FRAMES === 0) {
+      runOnnxInference();
+    }
   } else {
     displayCtx.fillStyle = '#020617';
     displayCtx.fillRect(0, 0, dw, dh);
@@ -345,6 +461,11 @@ function processFrame(now) {
   let textureScore = Math.min(100, Math.max(10, (lapVar / 90) * 100));
   let audioScore = Math.min(100, Math.max(10, (audioHfRatio / 0.32) * 100));
 
+  const usingOnnx = (state.mode === 'camera' || state.mode === 'upload') && state.onnxRealProb !== null;
+  if (usingOnnx) {
+    textureScore = Math.min(100, Math.max(1, state.onnxRealProb * 100));
+  }
+
   if (state.mode === 'demo-fake') {
     rppgScore = Math.min(rppgScore, 34);
     textureScore = Math.min(textureScore, 38);
@@ -358,7 +479,8 @@ function processFrame(now) {
     bpm: estBpm, snrDb: Number(snrDb.toFixed(1)), laplacianVar: Math.round(lapVar),
     audioHfRatio: Number(audioHfRatio.toFixed(2)), rppgScore: Math.round(rppgScore),
     textureScore: Math.round(textureScore), audioScore: Math.round(audioScore),
-    trustScore, fps: state.metrics.fps
+    trustScore, fps: state.metrics.fps,
+    onnxRealProb: usingOnnx ? Number(state.onnxRealProb.toFixed(4)) : null
   };
 
   if (state.frameCount % 25 === 0) {
@@ -475,4 +597,5 @@ window.addEventListener('load', () => {
   if (window.lucide) lucide.createIcons();
   setMode('demo-real');
   requestAnimationFrame(processFrame);
+  setTimeout(() => { loadOnnxModel(); }, 0);
 });
