@@ -1007,7 +1007,7 @@ function processFrame(now) {
   const audioHfRatio = hfEnergy / Math.max(lfEnergy, 1);
 
   let rppgScore = isLiveMode
-    ? Math.min(100, Math.max(5, ((snrDb - 2.0) / 5.0) * 100))
+    ? Math.min(100, Math.max(5, ((snrDb - 0.8) / 2.2) * 100))
     : Math.min(100, Math.max(8, ((snrDb - 1.0) / 5.2) * 100));
   let textureScore = Math.min(100, Math.max(10, (lapVar / 90) * 100));
   let audioScore = Math.min(100, Math.max(10, (audioHfRatio / 0.32) * 100));
@@ -1043,15 +1043,15 @@ function processFrame(now) {
     if (state.audioActive) {
       state.smoothAudioScore = emaSmooth(state.smoothAudioScore, audioScore, EMA_ALPHA);
       audioScore = state.smoothAudioScore;
-      wVisual = 0.30;
-      wRppg = 0.35;
-      wAudio = 0.25;
+      wRppg = 0.60;
+      wVisual = 0.20;
+      wAudio = 0.10;
       wTemporal = 0.10;
     } else {
-      wVisual = 0.40;
-      wRppg = 0.45;
+      wRppg = 0.70;
+      wVisual = 0.20;
       wAudio = 0.0;
-      wTemporal = 0.15;
+      wTemporal = 0.10;
     }
   }
 
@@ -1102,11 +1102,11 @@ function processFrame(now) {
       redFlags.push(`Agreement risk: ${lowMods.map(mod => mod.name).join(' + ')}`);
     }
 
-    // No-single-model override: high visual ONNX alone cannot force AUTHENTIC when pulse SNR is weak
-    const weakPulseOverride = usingOnnx && state.smoothOnnxRealProb > 0.80 && state.rawR.length >= 48 && snrDb < 2.8;
-    if (weakPulseOverride) {
-      adjustedTrust = Math.min(adjustedTrust, 62);
-      hardCap = Math.min(hardCap, 62);
+    // Saturated ONNX notice: high visual confidence cannot mask weak biological pulse (< 2.0 dB)
+    const saturatedOnnxOverride = usingOnnx && state.smoothOnnxRealProb > 0.96 && state.rawR.length >= 64 && snrDb < 2.0;
+    if (saturatedOnnxOverride) {
+      adjustedTrust = Math.min(adjustedTrust, 43);
+      hardCap = Math.min(hardCap, 43);
     }
 
     let highMod = null;
@@ -1117,8 +1117,8 @@ function processFrame(now) {
     }
 
     const hasDisagreement = !strongAnomaly && lowMods.length < 2 && highMod && lowMod && highMod.name !== lowMod.name;
-    if (!strongAnomaly && lowMods.length < 2 && weakPulseOverride) {
-      verdictReason = 'Visual looks real, but biological pulse is weak';
+    if (!strongAnomaly && saturatedOnnxOverride) {
+      verdictReason = 'Low biological pulse (rPPG SNR < 2.0 dB) despite high visual confidence';
     } else if (hasDisagreement) {
       adjustedTrust = Math.min(profile.authMin - 2, Math.max(profile.uncertainMin, adjustedTrust * 0.85));
       verdictReason = `Signal disagreement: ${highMod.name} vs ${lowMod.name}`;
@@ -1140,7 +1140,7 @@ function processFrame(now) {
 
   if (isLiveMode && redFlags.length === 0
       && !verdictReason.startsWith('Signal disagreement:')
-      && verdictReason !== 'Visual looks real, but biological pulse is weak') {
+      && !verdictReason.startsWith('Low biological pulse')) {
     verdictReason = trustScore >= profile.authMin
       ? 'All active signals consistent'
       : 'Borderline confidence across active signals';
@@ -1291,7 +1291,7 @@ function updateUI(displayMags) {
   if (vReason) {
     const reasonText = m.verdictReason || 'All active signals consistent';
     vReason.textContent = reasonText;
-    if (reasonText.startsWith('Flagged by:')) {
+    if (reasonText.startsWith('Flagged by:') || reasonText.startsWith('Low biological pulse')) {
       vReason.className = 'text-[11px] font-mono-tech text-rose-300 mt-1.5';
     } else if (reasonText.startsWith('Signal disagreement:')) {
       vReason.className = 'text-[11px] font-mono-tech text-amber-300 mt-1.5';
