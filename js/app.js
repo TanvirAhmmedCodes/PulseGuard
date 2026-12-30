@@ -1007,7 +1007,7 @@ function processFrame(now) {
   const audioHfRatio = hfEnergy / Math.max(lfEnergy, 1);
 
   let rppgScore = isLiveMode
-    ? Math.min(100, Math.max(15, ((snrDb - 0.2) / 4.2) * 100))
+    ? Math.min(100, Math.max(5, ((snrDb - 2.0) / 5.0) * 100))
     : Math.min(100, Math.max(8, ((snrDb - 1.0) / 5.2) * 100));
   let textureScore = Math.min(100, Math.max(10, (lapVar / 90) * 100));
   let audioScore = Math.min(100, Math.max(10, (audioHfRatio / 0.32) * 100));
@@ -1036,26 +1036,28 @@ function processFrame(now) {
     audioScore = Math.min(audioScore, 28);
   }
 
-  let wRppg = 0.45, wVisual = 0.30, wAudio = 0.25;
+  let wRppg = 0.45, wVisual = 0.30, wAudio = 0.25, wTemporal = 0.0;
   if (isLiveMode) {
     state.smoothRppgScore = emaSmooth(state.smoothRppgScore, rppgScore, EMA_ALPHA);
     rppgScore = state.smoothRppgScore;
     if (state.audioActive) {
       state.smoothAudioScore = emaSmooth(state.smoothAudioScore, audioScore, EMA_ALPHA);
       audioScore = state.smoothAudioScore;
-      wRppg = usingOnnx ? 0.35 : 0.45;
-      wVisual = usingOnnx ? 0.45 : 0.30;
-      wAudio = usingOnnx ? 0.20 : 0.25;
+      wVisual = 0.30;
+      wRppg = 0.35;
+      wAudio = 0.25;
+      wTemporal = 0.10;
     } else {
-      wRppg = usingOnnx ? 0.45 : 0.60;
-      wVisual = usingOnnx ? 0.55 : 0.40;
+      wVisual = 0.40;
+      wRppg = 0.45;
       wAudio = 0.0;
+      wTemporal = 0.15;
     }
   }
 
-  const rawTrust = state.audioActive || !isLiveMode
-    ? (rppgScore * wRppg + textureScore * wVisual + audioScore * wAudio)
-    : (rppgScore * wRppg + textureScore * wVisual);
+  const rawTrust = isLiveMode
+    ? (rppgScore * wRppg + textureScore * wVisual + temporalScore * wTemporal + (state.audioActive ? audioScore * wAudio : 0))
+    : (rppgScore * wRppg + textureScore * wVisual + audioScore * wAudio);
   let adjustedTrust = Math.min(99, Math.max(3, rawTrust / (0.85 + state.sensitivity * 0.15)));
 
   const profile = getActiveProfile();
@@ -1100,6 +1102,13 @@ function processFrame(now) {
       redFlags.push(`Agreement risk: ${lowMods.map(mod => mod.name).join(' + ')}`);
     }
 
+    // No-single-model override: high visual ONNX alone cannot force AUTHENTIC when pulse SNR is weak
+    const weakPulseOverride = usingOnnx && state.smoothOnnxRealProb > 0.80 && state.rawR.length >= 48 && snrDb < 2.8;
+    if (weakPulseOverride) {
+      adjustedTrust = Math.min(adjustedTrust, 62);
+      hardCap = Math.min(hardCap, 62);
+    }
+
     let highMod = null;
     let lowMod = null;
     for (const mod of activeMods) {
@@ -1108,7 +1117,9 @@ function processFrame(now) {
     }
 
     const hasDisagreement = !strongAnomaly && lowMods.length < 2 && highMod && lowMod && highMod.name !== lowMod.name;
-    if (hasDisagreement) {
+    if (!strongAnomaly && lowMods.length < 2 && weakPulseOverride) {
+      verdictReason = 'Visual looks real, but biological pulse is weak';
+    } else if (hasDisagreement) {
       adjustedTrust = Math.min(profile.authMin - 2, Math.max(profile.uncertainMin, adjustedTrust * 0.85));
       verdictReason = `Signal disagreement: ${highMod.name} vs ${lowMod.name}`;
     } else if (redFlags.length > 0) {
@@ -1127,7 +1138,9 @@ function processFrame(now) {
   }
   const trustScore = Math.round(Math.min(99, Math.max(3, trustScoreVal)));
 
-  if (isLiveMode && redFlags.length === 0 && !verdictReason.startsWith('Signal disagreement:')) {
+  if (isLiveMode && redFlags.length === 0
+      && !verdictReason.startsWith('Signal disagreement:')
+      && verdictReason !== 'Visual looks real, but biological pulse is weak') {
     verdictReason = trustScore >= profile.authMin
       ? 'All active signals consistent'
       : 'Borderline confidence across active signals';
@@ -1170,7 +1183,12 @@ function processFrame(now) {
     qualityHints,
     redFlags,
     verdictReason,
-    weights: { rppg: Math.round(wRppg * 100), visual: Math.round(wVisual * 100), audio: Math.round(wAudio * 100) }
+    weights: {
+      rppg: Math.round(wRppg * 100),
+      visual: Math.round(wVisual * 100),
+      audio: Math.round(wAudio * 100),
+      temporal: Math.round(wTemporal * 100)
+    }
   };
 
   if (state.frameCount % 25 === 0) {
