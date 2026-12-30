@@ -517,7 +517,7 @@ function renderSyntheticFace(ctx, w, h, t, isDeepfake) {
 
 function drawROIOverlays(ctx, w, h, trustScore, faceBox = null) {
   if (!state.showROI) return;
-  const color = trustScore >= 68 ? '#34d399' : trustScore >= 42 ? '#fbbf24' : '#fb7185';
+  const color = trustScore >= 72 ? '#34d399' : trustScore >= 50 ? '#fbbf24' : '#fb7185';
   if (faceBox) {
     ctx.save();
     ctx.strokeStyle = 'rgba(34, 211, 238, 0.55)';
@@ -865,10 +865,35 @@ function processFrame(now) {
   const rawTrust = state.audioActive || !isLiveMode
     ? (rppgScore * wRppg + textureScore * wVisual + audioScore * wAudio)
     : (rppgScore * wRppg + textureScore * wVisual);
-  const adjustedTrust = Math.min(99, Math.max(3, rawTrust / (0.85 + state.sensitivity * 0.15)));
-  const trustScore = Math.round(isLiveMode
+  let adjustedTrust = Math.min(99, Math.max(3, rawTrust / (0.85 + state.sensitivity * 0.15)));
+
+  const redFlags = [];
+  let hardCap = 99;
+  if (isLiveMode) {
+    if (state.rawR.length >= 64 && snrDb < 1.2) {
+      adjustedTrust *= 0.80;
+      redFlags.push('Weak biological pulse');
+    }
+    if (usingOnnx && state.smoothOnnxRealProb < 0.35) {
+      adjustedTrust = Math.min(adjustedTrust, 44);
+      hardCap = Math.min(hardCap, 44);
+      redFlags.push('Visual ONNX anomaly');
+    }
+    if (usingAudioOnnx && state.smoothOnnxAudioRealProb < 0.35) {
+      adjustedTrust = Math.min(adjustedTrust * 0.62, 46);
+      hardCap = Math.min(hardCap, 46);
+      redFlags.push('Audio vocoder anomaly');
+    }
+    adjustedTrust = Math.min(99, Math.max(3, adjustedTrust));
+  }
+
+  let trustScoreVal = isLiveMode
     ? (state.smoothTrustScore = emaSmooth(state.smoothTrustScore, adjustedTrust, EMA_ALPHA))
-    : adjustedTrust);
+    : adjustedTrust;
+  if (isLiveMode && hardCap < 99) {
+    trustScoreVal = Math.min(trustScoreVal, hardCap);
+  }
+  const trustScore = Math.round(Math.min(99, Math.max(3, trustScoreVal)));
 
   state.metrics = {
     bpm: estBpm, snrDb: Number(snrDb.toFixed(1)), laplacianVar: Math.round(lapVar),
@@ -881,6 +906,7 @@ function processFrame(now) {
     onnxAudioRealProb: usingAudioOnnx ? Number(state.smoothOnnxAudioRealProb.toFixed(4)) : null,
     faceTracked: !isLiveMode || state.faceDetectorStatus !== 'loaded' || state.faceDetected,
     audioActive: state.audioActive || !isLiveMode,
+    redFlags,
     weights: { rppg: Math.round(wRppg * 100), visual: Math.round(wVisual * 100), audio: Math.round(wAudio * 100) }
   };
 
@@ -937,14 +963,15 @@ function updateUI(displayMags) {
   const card = document.getElementById('verdict-card');
   const vLabel = document.getElementById('verdict-label');
   const vDesc = document.getElementById('verdict-desc');
+  const vReason = document.getElementById('verdict-reason');
 
-  if (m.trustScore >= 68) {
+  if (m.trustScore >= 72) {
     card.className = 'glass-card rounded-2xl p-5 border-l-4 border-l-emerald-500 transition-colors';
     vLabel.textContent = 'AUTHENTIC';
     vLabel.className = 'text-2xl font-extrabold tracking-tight text-emerald-400 mt-0.5';
     vDesc.textContent = 'Consistent biological pulse periodicity & natural spectral energy.';
     bar.className = 'h-full bg-gradient-to-r from-emerald-500 to-cyan-400 rounded-full transition-all duration-300';
-  } else if (m.trustScore >= 42) {
+  } else if (m.trustScore >= 50) {
     card.className = 'glass-card rounded-2xl p-5 border-l-4 border-l-amber-400 transition-colors';
     vLabel.textContent = 'UNCERTAIN';
     vLabel.className = 'text-2xl font-extrabold tracking-tight text-amber-400 mt-0.5';
@@ -958,8 +985,24 @@ function updateUI(displayMags) {
     bar.className = 'h-full bg-gradient-to-r from-rose-600 to-orange-400 rounded-full transition-all duration-300';
   }
 
+  if (vReason) {
+    if (m.redFlags && m.redFlags.length > 0) {
+      vReason.textContent = `Flagged by: ${m.redFlags.join(', ')}`;
+      vReason.className = 'text-[11px] font-mono-tech text-rose-300 mt-1.5';
+    } else if (m.trustScore >= 72) {
+      vReason.textContent = 'All active signals consistent';
+      vReason.className = 'text-[11px] font-mono-tech text-emerald-300/90 mt-1.5';
+    } else if (state.mode === 'demo-fake') {
+      vReason.textContent = 'Synthetic deepfake demo profile active';
+      vReason.className = 'text-[11px] font-mono-tech text-rose-300/90 mt-1.5';
+    } else {
+      vReason.textContent = 'Borderline confidence across active signals';
+      vReason.className = 'text-[11px] font-mono-tech text-amber-300/90 mt-1.5';
+    }
+  }
+
   rppgChart.data.datasets[0].data = state.pulseBuf;
-  rppgChart.data.datasets[0].borderColor = m.trustScore >= 68 ? '#34d399' : m.trustScore >= 42 ? '#fbbf24' : '#fb7185';
+  rppgChart.data.datasets[0].borderColor = m.trustScore >= 72 ? '#34d399' : m.trustScore >= 50 ? '#fbbf24' : '#fb7185';
   rppgChart.update('none');
   fftChart.data.datasets[0].data = displayMags;
   fftChart.update('none');
