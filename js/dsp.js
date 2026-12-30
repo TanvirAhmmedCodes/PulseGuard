@@ -137,15 +137,15 @@ function getROIs(w, h, preset, faceBox = null) {
     const fw = faceBox.w;
     const fh = faceBox.h;
     if (preset === 'forehead') {
-      return [clampROI({ label: 'Forehead', x: fx + fw * 0.24, y: fy + fh * 0.08, bw: fw * 0.52, bh: fh * 0.16 }, w, h)];
+      return [clampROI({ label: 'Forehead', x: fx + fw * 0.26, y: fy + fh * 0.01, bw: fw * 0.48, bh: fh * 0.11 }, w, h)];
     }
     if (preset === 'center') {
       return [clampROI({ label: 'Face ROI', x: fx + fw * 0.12, y: fy + fh * 0.10, bw: fw * 0.76, bh: fh * 0.78 }, w, h)];
     }
     return [
-      clampROI({ label: 'Forehead', x: fx + fw * 0.26, y: fy + fh * 0.08, bw: fw * 0.48, bh: fh * 0.15 }, w, h),
-      clampROI({ label: 'L-Cheek', x: fx + fw * 0.14, y: fy + fh * 0.50, bw: fw * 0.22, bh: fh * 0.17 }, w, h),
-      clampROI({ label: 'R-Cheek', x: fx + fw * 0.64, y: fy + fh * 0.50, bw: fw * 0.22, bh: fh * 0.17 }, w, h)
+      clampROI({ label: 'Forehead', x: fx + fw * 0.28, y: fy + fh * 0.01, bw: fw * 0.44, bh: fh * 0.10 }, w, h),
+      clampROI({ label: 'L-Cheek', x: fx + fw * 0.14, y: fy + fh * 0.55, bw: fw * 0.20, bh: fh * 0.15 }, w, h),
+      clampROI({ label: 'R-Cheek', x: fx + fw * 0.66, y: fy + fh * 0.55, bw: fw * 0.20, bh: fh * 0.15 }, w, h)
     ];
   }
 

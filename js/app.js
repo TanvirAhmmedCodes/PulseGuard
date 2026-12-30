@@ -8,6 +8,8 @@ const ONNX_INFER_EVERY_N_FRAMES = 5;
 const AUDIO_ONNX_MODEL_URL = 'models/pulseguard_audio.onnx';
 const AUDIO_MEL_BINS = 64;
 const AUDIO_MEL_FRAMES = 128;
+const AUDIO_MAX_FREQ_HZ = 8000;
+const AUDIO_ANALYSER_FFT_SIZE = 1024;
 const AUDIO_ONNX_MIN_FRAMES = 32;
 const AUDIO_ONNX_INFER_EVERY_N_FRAMES = 25;
 const ORT_WASM_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
@@ -19,9 +21,13 @@ const FACE_BOX_SMOOTH_ALPHA = 0.35;
 const FACE_LOST_GRACE_MS = 450;
 const FACE_CROP_PAD_RATIO = 0.15;
 
-const EMA_ALPHA = 0.2;
+const EMA_ALPHA = 0.25;
 const AUDIO_SILENCE_THRESHOLD = 4.0;
 const AUDIO_SILENCE_GRACE_FRAMES = 12;
+
+function isLiveStreamMode() {
+  return state.mode === 'camera' || state.mode === 'upload' || state.mode === 'tab';
+}
 
 const state = {
   mode: 'demo-real',
@@ -34,6 +40,7 @@ const state = {
   analyser: null,
   audioSource: null,
   mediaElSource: null,
+  mediaElAnalyser: null,
   onnxSession: null,
   onnxStatus: 'idle',
   onnxBusy: false,
@@ -72,7 +79,8 @@ const state = {
   metrics: {
     bpm: 74, snrDb: 4.8, laplacianVar: 1900, audioHfRatio: 0.50,
     rppgScore: 90, textureScore: 88, audioScore: 85, trustScore: 88, fps: 30,
-    onnxRealProb: null, onnxAudioRealProb: null, faceTracked: true, audioActive: true
+    onnxRealProb: null, onnxAudioRealProb: null, faceTracked: true, audioActive: true,
+    audioSampleRate: null, verdictReason: 'All active signals consistent', redFlags: []
   },
   sessionLog: [],
   frameCount: 0,
@@ -179,40 +187,76 @@ function melToHz(mel) {
 }
 
 function getMelMap(numFftBins, sampleRate) {
-  const key = `${numFftBins}_${sampleRate}`;
-  if (state.melMapCache && state.melMapCache.key === key) return state.melMapCache.ranges;
+  const key = `${numFftBins}_${sampleRate}_${AUDIO_MAX_FREQ_HZ}`;
+  if (state.melMapCache && state.melMapCache.key === key) return state.melMapCache.filters;
 
-  const fMax = Math.min(8000, sampleRate * 0.5);
+  const nyquist = sampleRate * 0.5;
+  const fMax = Math.min(AUDIO_MAX_FREQ_HZ, nyquist);
   const melMin = hzToMel(0);
   const melMax = hzToMel(fMax);
-  const ranges = new Array(AUDIO_MEL_BINS);
-  for (let m = 0; m < AUDIO_MEL_BINS; m++) {
-    const fLow = melToHz(melMin + ((melMax - melMin) * m) / (AUDIO_MEL_BINS + 1));
-    const fHigh = melToHz(melMin + ((melMax - melMin) * (m + 2)) / (AUDIO_MEL_BINS + 1));
-    const iStart = Math.max(0, Math.min(numFftBins - 1, Math.floor((fLow / (sampleRate * 0.5)) * numFftBins)));
-    const iEnd = Math.max(iStart, Math.min(numFftBins - 1, Math.ceil((fHigh / (sampleRate * 0.5)) * numFftBins)));
-    ranges[m] = [iStart, iEnd];
+
+  const melPoints = new Float64Array(AUDIO_MEL_BINS + 2);
+  for (let i = 0; i < AUDIO_MEL_BINS + 2; i++) {
+    melPoints[i] = melToHz(melMin + ((melMax - melMin) * i) / (AUDIO_MEL_BINS + 1));
   }
-  state.melMapCache = { key, ranges };
-  return ranges;
+
+  const filters = new Array(AUDIO_MEL_BINS);
+  for (let m = 0; m < AUDIO_MEL_BINS; m++) {
+    const fLeft = melPoints[m];
+    const fCenter = melPoints[m + 1];
+    const fRight = melPoints[m + 2];
+    const leftSpan = Math.max(fCenter - fLeft, 1e-6);
+    const rightSpan = Math.max(fRight - fCenter, 1e-6);
+    const indices = [];
+    const weights = [];
+    let weightSum = 0;
+
+    for (let k = 0; k < numFftBins; k++) {
+      const hz = (k * nyquist) / numFftBins;
+      if (hz > fMax) break;
+      let w = 0;
+      if (hz >= fLeft && hz <= fCenter) {
+        w = (hz - fLeft) / leftSpan;
+      } else if (hz > fCenter && hz <= fRight) {
+        w = (fRight - hz) / rightSpan;
+      }
+      if (w > 0) {
+        indices.push(k);
+        weights.push(w);
+        weightSum += w;
+      }
+    }
+
+    if (indices.length === 0) {
+      const nearest = Math.max(0, Math.min(numFftBins - 1, Math.round((fCenter / nyquist) * numFftBins)));
+      indices.push(nearest);
+      weights.push(1);
+      weightSum = 1;
+    }
+
+    for (let j = 0; j < weights.length; j++) weights[j] /= weightSum;
+    filters[m] = { indices, weights };
+  }
+
+  state.melMapCache = { key, filters };
+  return filters;
 }
 
-function pushAudioMelFrame(rawAudio) {
-  const sr = (state.audioCtx && state.audioCtx.sampleRate) ? state.audioCtx.sampleRate : 44100;
-  const ranges = getMelMap(rawAudio.length, sr);
+function pushAudioMelFrame(rawFloatDb) {
+  const sr = (state.audioCtx && state.audioCtx.sampleRate) ? state.audioCtx.sampleRate : 48000;
+  const filters = getMelMap(rawFloatDb.length, sr);
   const frame = new Float32Array(AUDIO_MEL_BINS);
-  const logDenom = Math.log1p(255);
 
   for (let m = 0; m < AUDIO_MEL_BINS; m++) {
-    const [start, end] = ranges[m];
-    let sum = 0;
-    let count = 0;
-    for (let i = start; i <= end; i++) {
-      sum += rawAudio[i] || 0;
-      count++;
+    const { indices, weights } = filters[m];
+    let power = 0;
+    for (let j = 0; j < indices.length; j++) {
+      const db = Number.isFinite(rawFloatDb[indices[j]]) ? rawFloatDb[indices[j]] : -100;
+      const clampedDb = Math.max(-100, Math.min(0, db));
+      power += Math.pow(10, clampedDb / 10) * weights[j];
     }
-    const meanVal = count > 0 ? sum / count : 0;
-    frame[m] = Math.min(1, Math.max(0, Math.log1p(meanVal) / logDenom));
+    const melDb = 10 * Math.log10(Math.max(power, 1e-10));
+    frame[m] = Math.min(1, Math.max(0, (melDb + 80) / 80));
   }
 
   state.audioMelRing.push(frame);
@@ -221,7 +265,7 @@ function pushAudioMelFrame(rawAudio) {
 
 async function runAudioOnnxInference() {
   if (!state.audioOnnxSession || state.audioOnnxBusy) return;
-  if (state.mode !== 'camera' && state.mode !== 'upload') return;
+  if (!isLiveStreamMode()) return;
   if (!state.audioActive || state.audioMelRing.length < AUDIO_ONNX_MIN_FRAMES) return;
 
   state.audioOnnxBusy = true;
@@ -400,7 +444,7 @@ function preprocessVideoForOnnx(video, faceNorm) {
 
 async function runOnnxInference() {
   if (!state.onnxSession || state.onnxBusy) return;
-  if (state.mode !== 'camera' && state.mode !== 'upload') return;
+  if (!isLiveStreamMode()) return;
   if (videoEl.readyState < 2 || !videoEl.videoWidth || !videoEl.videoHeight) return;
   if (state.faceDetectorStatus === 'loaded' && !state.faceDetected) return;
 
@@ -517,7 +561,7 @@ function renderSyntheticFace(ctx, w, h, t, isDeepfake) {
 
 function drawROIOverlays(ctx, w, h, trustScore, faceBox = null) {
   if (!state.showROI) return;
-  const color = trustScore >= 72 ? '#34d399' : trustScore >= 50 ? '#fbbf24' : '#fb7185';
+  const color = trustScore >= 68 ? '#34d399' : trustScore >= 45 ? '#fbbf24' : '#fb7185';
   if (faceBox) {
     ctx.save();
     ctx.strokeStyle = 'rgba(34, 211, 238, 0.55)';
@@ -656,6 +700,45 @@ async function setMode(newMode) {
       showToast('Camera permission denied or unavailable. Switching to Demo mode.', 'warn');
       setMode('demo-real');
     }
+  } else if (newMode === 'tab') {
+    overlaySrc.textContent = 'MODE: SCAN TAB';
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+      showToast('Tab/screen capture is not supported in this browser.', 'error');
+      setMode('demo-real');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: true
+      });
+      state.stream = stream;
+      const vTrack = stream.getVideoTracks()[0];
+      if (vTrack) {
+        vTrack.onended = () => {
+          if (state.mode === 'tab') {
+            showToast('Tab sharing ended. Returned to Demo mode.', 'info');
+            setMode('demo-real');
+          }
+        };
+      }
+      videoEl.srcObject = stream;
+      await videoEl.play();
+      if (stream.getAudioTracks().length > 0) {
+        attachStreamAudio(stream);
+        audioStatus.textContent = 'Tab Audio FFT';
+        showToast('Scanning live tab video and audio locally.', 'success');
+      } else {
+        state.analyser = null;
+        state.audioActive = false;
+        audioStatus.textContent = 'No Audio (Excluded)';
+        showToast('No tab audio shared. Scanning Visual + rPPG only.', 'warn');
+      }
+      updateStatusBadge('Live Tab Scan Active', 'cyan');
+    } catch (err) {
+      showToast('Tab capture cancelled or permission denied. Returned to Demo mode.', 'warn');
+      setMode('demo-real');
+    }
   }
 }
 
@@ -664,7 +747,7 @@ function attachStreamAudio(stream) {
     if (!state.audioCtx) state.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     if (state.audioCtx.state === 'suspended') state.audioCtx.resume();
     state.analyser = state.audioCtx.createAnalyser();
-    state.analyser.fftSize = 256;
+    state.analyser.fftSize = AUDIO_ANALYSER_FFT_SIZE;
     state.audioSource = state.audioCtx.createMediaStreamSource(stream);
     state.audioSource.connect(state.analyser);
   } catch (_) {}
@@ -675,10 +758,13 @@ function attachMediaElementAudio(el) {
     if (!state.audioCtx) state.audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     if (state.audioCtx.state === 'suspended') state.audioCtx.resume();
     if (!state.mediaElSource) state.mediaElSource = state.audioCtx.createMediaElementSource(el);
-    state.analyser = state.audioCtx.createAnalyser();
-    state.analyser.fftSize = 256;
-    state.mediaElSource.connect(state.analyser);
-    state.analyser.connect(state.audioCtx.destination);
+    if (!state.mediaElAnalyser) {
+      state.mediaElAnalyser = state.audioCtx.createAnalyser();
+      state.mediaElAnalyser.fftSize = AUDIO_ANALYSER_FFT_SIZE;
+      state.mediaElSource.connect(state.mediaElAnalyser);
+      state.mediaElAnalyser.connect(state.audioCtx.destination);
+    }
+    state.analyser = state.mediaElAnalyser;
   } catch (_) {}
 }
 
@@ -715,7 +801,7 @@ function processFrame(now) {
 
   const dw = displayCanvas.width, dh = displayCanvas.height;
   const pw = procCanvas.width, ph = procCanvas.height;
-  const isLiveMode = state.mode === 'camera' || state.mode === 'upload';
+  const isLiveMode = isLiveStreamMode();
 
   let dispFaceBox = null;
   let procFaceBox = null;
@@ -781,16 +867,22 @@ function processFrame(now) {
   let hfEnergy = 0, lfEnergy = 0, totalAudioEnergy = 0;
   if (state.analyser && isLiveMode) {
     const rawAudio = new Uint8Array(state.analyser.frequencyBinCount);
+    const rawFloatDb = new Float32Array(state.analyser.frequencyBinCount);
     state.analyser.getByteFrequencyData(rawAudio);
-    const step = Math.max(1, Math.floor(rawAudio.length / AUDIO_BINS));
+    state.analyser.getFloatFrequencyData(rawFloatDb);
+    const sr = (state.audioCtx && state.audioCtx.sampleRate) ? state.audioCtx.sampleRate : 48000;
+    const nyquist = sr * 0.5;
+    const maxBin = Math.min(rawAudio.length, Math.max(AUDIO_BINS, Math.floor((12000 / nyquist) * rawAudio.length)));
+    const step = Math.max(1, maxBin / AUDIO_BINS);
     for (let i = 0; i < AUDIO_BINS; i++) {
-      const v = rawAudio[i * step] || 0;
+      const v = rawAudio[Math.min(rawAudio.length - 1, Math.floor(i * step))] || 0;
       state.audioSpec[i] = v;
       totalAudioEnergy += v;
       if (i < AUDIO_BINS / 2) lfEnergy += v; else hfEnergy += v;
     }
     const avgAudioEnergy = totalAudioEnergy / AUDIO_BINS;
-    const noAudioTrack = state.mode === 'upload' && videoEl.audioTracks && videoEl.audioTracks.length === 0;
+    const noAudioTrack = (state.mode === 'upload' && videoEl.audioTracks && videoEl.audioTracks.length === 0)
+      || (state.mode === 'tab' && state.stream && state.stream.getAudioTracks().length === 0);
     if (noAudioTrack || avgAudioEnergy < AUDIO_SILENCE_THRESHOLD) {
       state.silentAudioFrames++;
       if (noAudioTrack || state.silentAudioFrames >= AUDIO_SILENCE_GRACE_FRAMES) {
@@ -799,7 +891,7 @@ function processFrame(now) {
     } else {
       state.silentAudioFrames = 0;
       state.audioActive = true;
-      pushAudioMelFrame(rawAudio);
+      pushAudioMelFrame(rawFloatDb);
       state.audioOnnxInferFrame++;
       if (state.audioOnnxSession && state.audioOnnxInferFrame % AUDIO_ONNX_INFER_EVERY_N_FRAMES === 0) {
         runAudioOnnxInference();
@@ -868,23 +960,62 @@ function processFrame(now) {
   let adjustedTrust = Math.min(99, Math.max(3, rawTrust / (0.85 + state.sensitivity * 0.15)));
 
   const redFlags = [];
+  let verdictReason = 'All active signals consistent';
   let hardCap = 99;
   if (isLiveMode) {
-    if (state.rawR.length >= 64 && snrDb < 1.2) {
-      adjustedTrust *= 0.80;
-      redFlags.push('Weak biological pulse');
+    const activeMods = [];
+    if (state.rawR.length >= 48) {
+      activeMods.push({ name: 'rPPG Pulse', prob: rppgScore / 100 });
     }
-    if (usingOnnx && state.smoothOnnxRealProb < 0.35) {
-      adjustedTrust = Math.min(adjustedTrust, 44);
+    activeMods.push({
+      name: usingOnnx ? 'Visual ONNX' : 'Spatial Texture',
+      prob: usingOnnx ? state.smoothOnnxRealProb : textureScore / 100
+    });
+    if (state.audioActive) {
+      activeMods.push({
+        name: usingAudioOnnx ? 'Audio ONNX' : 'Audio Spectral',
+        prob: usingAudioOnnx ? state.smoothOnnxAudioRealProb : audioScore / 100
+      });
+    }
+
+    let strongAnomaly = false;
+    if (usingOnnx && state.smoothOnnxRealProb < 0.18) {
+      adjustedTrust = Math.min(adjustedTrust * 0.60, 42);
+      hardCap = Math.min(hardCap, 42);
+      strongAnomaly = true;
+      redFlags.push('Visual ONNX high-confidence anomaly');
+    }
+    if (usingAudioOnnx && state.smoothOnnxAudioRealProb < 0.18) {
+      adjustedTrust = Math.min(adjustedTrust * 0.62, 43);
+      hardCap = Math.min(hardCap, 43);
+      strongAnomaly = true;
+      redFlags.push('Audio ONNX high-confidence anomaly');
+    }
+
+    const lowMods = activeMods.filter(mod => mod.prob < 0.42);
+    if (!strongAnomaly && lowMods.length >= 2) {
+      adjustedTrust = Math.min(adjustedTrust * 0.72, 44);
       hardCap = Math.min(hardCap, 44);
-      redFlags.push('Visual ONNX anomaly');
+      redFlags.push(`Agreement risk: ${lowMods.map(mod => mod.name).join(' + ')}`);
     }
-    if (usingAudioOnnx && state.smoothOnnxAudioRealProb < 0.35) {
-      adjustedTrust = Math.min(adjustedTrust * 0.62, 46);
-      hardCap = Math.min(hardCap, 46);
-      redFlags.push('Audio vocoder anomaly');
+
+    let highMod = null;
+    let lowMod = null;
+    for (const mod of activeMods) {
+      if (mod.prob > 0.72 && (!highMod || mod.prob > highMod.prob)) highMod = mod;
+      if (mod.prob < 0.35 && (!lowMod || mod.prob < lowMod.prob)) lowMod = mod;
+    }
+
+    const hasDisagreement = !strongAnomaly && lowMods.length < 2 && highMod && lowMod && highMod.name !== lowMod.name;
+    if (hasDisagreement) {
+      adjustedTrust = Math.min(64, Math.max(45, adjustedTrust * 0.85));
+      verdictReason = `Signal disagreement: ${highMod.name} vs ${lowMod.name}`;
+    } else if (redFlags.length > 0) {
+      verdictReason = `Flagged by: ${redFlags.join(', ')}`;
     }
     adjustedTrust = Math.min(99, Math.max(3, adjustedTrust));
+  } else if (state.mode === 'demo-fake') {
+    verdictReason = 'Synthetic deepfake demo profile active';
   }
 
   let trustScoreVal = isLiveMode
@@ -895,6 +1026,13 @@ function processFrame(now) {
   }
   const trustScore = Math.round(Math.min(99, Math.max(3, trustScoreVal)));
 
+  if (isLiveMode && redFlags.length === 0 && !verdictReason.startsWith('Signal disagreement:')) {
+    verdictReason = trustScore >= 68
+      ? 'All active signals consistent'
+      : 'Borderline confidence across active signals';
+  }
+
+  const audioSampleRate = (state.audioCtx && isLiveMode) ? state.audioCtx.sampleRate : null;
   state.metrics = {
     bpm: estBpm, snrDb: Number(snrDb.toFixed(1)), laplacianVar: Math.round(lapVar),
     audioHfRatio: state.audioActive || !isLiveMode ? Number(audioHfRatio.toFixed(2)) : 0,
@@ -904,9 +1042,11 @@ function processFrame(now) {
     trustScore, fps: state.metrics.fps,
     onnxRealProb: usingOnnx ? Number(state.smoothOnnxRealProb.toFixed(4)) : null,
     onnxAudioRealProb: usingAudioOnnx ? Number(state.smoothOnnxAudioRealProb.toFixed(4)) : null,
+    audioSampleRate,
     faceTracked: !isLiveMode || state.faceDetectorStatus !== 'loaded' || state.faceDetected,
     audioActive: state.audioActive || !isLiveMode,
     redFlags,
+    verdictReason,
     weights: { rppg: Math.round(wRppg * 100), visual: Math.round(wVisual * 100), audio: Math.round(wAudio * 100) }
   };
 
@@ -921,7 +1061,7 @@ function processFrame(now) {
 
 function updateUI(displayMags) {
   const m = state.metrics;
-  const isLiveMode = state.mode === 'camera' || state.mode === 'upload';
+  const isLiveMode = isLiveStreamMode();
   document.getElementById('overlay-bpm').textContent = `HR: ${m.bpm || '--'} BPM`;
   document.getElementById('kpi-bpm').textContent = m.bpm || '--';
   document.getElementById('kpi-artifact').textContent = m.laplacianVar;
@@ -953,6 +1093,8 @@ function updateUI(displayMags) {
       audioStatus.textContent = 'No Audio (Excluded)';
     } else if (state.mode === 'camera') {
       audioStatus.textContent = 'Live Mic FFT';
+    } else if (state.mode === 'tab') {
+      audioStatus.textContent = 'Tab Audio FFT';
     } else if (state.mode === 'upload') {
       audioStatus.textContent = 'File Audio FFT';
     }
@@ -965,13 +1107,13 @@ function updateUI(displayMags) {
   const vDesc = document.getElementById('verdict-desc');
   const vReason = document.getElementById('verdict-reason');
 
-  if (m.trustScore >= 72) {
+  if (m.trustScore >= 68) {
     card.className = 'glass-card rounded-2xl p-5 border-l-4 border-l-emerald-500 transition-colors';
     vLabel.textContent = 'AUTHENTIC';
     vLabel.className = 'text-2xl font-extrabold tracking-tight text-emerald-400 mt-0.5';
     vDesc.textContent = 'Consistent biological pulse periodicity & natural spectral energy.';
     bar.className = 'h-full bg-gradient-to-r from-emerald-500 to-cyan-400 rounded-full transition-all duration-300';
-  } else if (m.trustScore >= 50) {
+  } else if (m.trustScore >= 45) {
     card.className = 'glass-card rounded-2xl p-5 border-l-4 border-l-amber-400 transition-colors';
     vLabel.textContent = 'UNCERTAIN';
     vLabel.className = 'text-2xl font-extrabold tracking-tight text-amber-400 mt-0.5';
@@ -986,23 +1128,23 @@ function updateUI(displayMags) {
   }
 
   if (vReason) {
-    if (m.redFlags && m.redFlags.length > 0) {
-      vReason.textContent = `Flagged by: ${m.redFlags.join(', ')}`;
+    const reasonText = m.verdictReason || 'All active signals consistent';
+    vReason.textContent = reasonText;
+    if (reasonText.startsWith('Flagged by:')) {
       vReason.className = 'text-[11px] font-mono-tech text-rose-300 mt-1.5';
-    } else if (m.trustScore >= 72) {
-      vReason.textContent = 'All active signals consistent';
+    } else if (reasonText.startsWith('Signal disagreement:')) {
+      vReason.className = 'text-[11px] font-mono-tech text-amber-300 mt-1.5';
+    } else if (m.trustScore >= 68) {
       vReason.className = 'text-[11px] font-mono-tech text-emerald-300/90 mt-1.5';
     } else if (state.mode === 'demo-fake') {
-      vReason.textContent = 'Synthetic deepfake demo profile active';
       vReason.className = 'text-[11px] font-mono-tech text-rose-300/90 mt-1.5';
     } else {
-      vReason.textContent = 'Borderline confidence across active signals';
       vReason.className = 'text-[11px] font-mono-tech text-amber-300/90 mt-1.5';
     }
   }
 
   rppgChart.data.datasets[0].data = state.pulseBuf;
-  rppgChart.data.datasets[0].borderColor = m.trustScore >= 72 ? '#34d399' : m.trustScore >= 50 ? '#fbbf24' : '#fb7185';
+  rppgChart.data.datasets[0].borderColor = m.trustScore >= 68 ? '#34d399' : m.trustScore >= 45 ? '#fbbf24' : '#fb7185';
   rppgChart.update('none');
   fftChart.data.datasets[0].data = displayMags;
   fftChart.update('none');
@@ -1054,6 +1196,8 @@ document.getElementById('btn-export').addEventListener('click', () => {
   const payload = {
     app: 'PulseGuard Edge v1.0', exportedAt: new Date().toISOString(),
     mode: state.mode, sensitivity: state.sensitivity, roiPreset: state.roiPreset,
+    audioSampleRate: state.metrics.audioSampleRate,
+    verdictReason: state.metrics.verdictReason,
     latestMetrics: state.metrics, samples: state.sessionLog
   };
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });

@@ -58,6 +58,10 @@
           <i data-lucide="camera" class="w-4 h-4"></i>
           Live Camera
         </button>
+        <button data-mode="tab" class="mode-btn px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition flex items-center gap-1.5 bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-slate-700">
+          <i data-lucide="monitor-play" class="w-4 h-4"></i>
+          Scan Tab
+        </button>
         <label class="cursor-pointer px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold transition flex items-center gap-1.5 bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-slate-700">
           <i data-lucide="upload" class="w-4 h-4"></i>
           <span>Upload Video</span>
@@ -269,6 +273,10 @@
       </div>
     </section>
   </main>
+
+  <footer class="max-w-7xl mx-auto px-4 sm:px-6 pb-6 pt-1 text-center text-[11px] text-slate-500">
+    Disclaimer: Accuracy on modern compressed videos depends on lighting, face tracking, and model training dataset diversity.
+  </footer>
 
   <script src="js/dsp.js"></script>
   <script src="js/charts.js"></script>
