@@ -117,7 +117,38 @@ function computePOSSignal(rArr, gArr, bArr) {
   return out;
 }
 
-function getROIs(w, h, preset) {
+function emaSmooth(prev, next, alpha = 0.2) {
+  if (prev === null || prev === undefined || Number.isNaN(prev)) return next;
+  return prev + alpha * (next - prev);
+}
+
+function clampROI(roi, w, h) {
+  const x = Math.max(0, Math.min(w - 2, roi.x));
+  const y = Math.max(0, Math.min(h - 2, roi.y));
+  const bw = Math.max(2, Math.min(w - x, roi.bw));
+  const bh = Math.max(2, Math.min(h - y, roi.bh));
+  return { label: roi.label, x, y, bw, bh };
+}
+
+function getROIs(w, h, preset, faceBox = null) {
+  if (faceBox && faceBox.w > 4 && faceBox.h > 4) {
+    const fx = faceBox.x;
+    const fy = faceBox.y;
+    const fw = faceBox.w;
+    const fh = faceBox.h;
+    if (preset === 'forehead') {
+      return [clampROI({ label: 'Forehead', x: fx + fw * 0.24, y: fy + fh * 0.08, bw: fw * 0.52, bh: fh * 0.16 }, w, h)];
+    }
+    if (preset === 'center') {
+      return [clampROI({ label: 'Face ROI', x: fx + fw * 0.12, y: fy + fh * 0.10, bw: fw * 0.76, bh: fh * 0.78 }, w, h)];
+    }
+    return [
+      clampROI({ label: 'Forehead', x: fx + fw * 0.26, y: fy + fh * 0.08, bw: fw * 0.48, bh: fh * 0.15 }, w, h),
+      clampROI({ label: 'L-Cheek', x: fx + fw * 0.14, y: fy + fh * 0.50, bw: fw * 0.22, bh: fh * 0.17 }, w, h),
+      clampROI({ label: 'R-Cheek', x: fx + fw * 0.64, y: fy + fh * 0.50, bw: fw * 0.22, bh: fh * 0.17 }, w, h)
+    ];
+  }
+
   if (preset === 'forehead') {
     return [{ label: 'Forehead', x: w * 0.38, y: h * 0.22, bw: w * 0.24, bh: h * 0.13 }];
   }
@@ -131,9 +162,9 @@ function getROIs(w, h, preset) {
   ];
 }
 
-function analyzeROIFrame(imageData, pw, ph, preset) {
+function analyzeROIFrame(imageData, pw, ph, preset, faceBox = null) {
   const data = imageData.data;
-  const rois = getROIs(pw, ph, preset);
+  const rois = getROIs(pw, ph, preset, faceBox);
   let sumR = 0, sumG = 0, sumB = 0, count = 0;
   let lapSum = 0, lapSum2 = 0, lapCount = 0;
 

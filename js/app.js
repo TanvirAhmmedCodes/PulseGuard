@@ -1,9 +1,20 @@
-// PulseGuard Main App Controller - Stream Lifecycle, Rendering & Forensics UI
+// PulseGuard Main App Controller - Stream Lifecycle, Face Tracking, Rendering & Forensics UI
 const ONNX_MODEL_URL = 'models/pulseguard_visual.onnx';
 const ONNX_INPUT_SIZE = 224;
 const ONNX_MEAN = [0.485, 0.456, 0.406];
 const ONNX_STD = [0.229, 0.224, 0.225];
 const ONNX_INFER_EVERY_N_FRAMES = 5;
+
+const MEDIAPIPE_WASM_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm';
+const MEDIAPIPE_FACE_MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite';
+const FACE_DETECT_EVERY_N_FRAMES = 2;
+const FACE_BOX_SMOOTH_ALPHA = 0.35;
+const FACE_LOST_GRACE_MS = 450;
+const FACE_CROP_PAD_RATIO = 0.15;
+
+const EMA_ALPHA = 0.2;
+const AUDIO_SILENCE_THRESHOLD = 4.0;
+const AUDIO_SILENCE_GRACE_FRAMES = 12;
 
 const state = {
   mode: 'demo-real',
@@ -22,6 +33,21 @@ const state = {
   onnxInferFrame: 0,
   onnxRealProb: null,
   onnxFakeProb: null,
+  faceDetector: null,
+  faceDetectorStatus: 'idle',
+  faceDetectFrame: 0,
+  lastVideoTimestampMs: -1,
+  rawFaceNorm: null,
+  trackedFaceNorm: null,
+  faceDetected: false,
+  lastFaceSeenMs: 0,
+  smoothOnnxRealProb: null,
+  smoothRppgScore: null,
+  smoothAudioScore: null,
+  smoothTrustScore: null,
+  silentAudioFrames: 0,
+  audioActive: true,
+  lastDisplayMags: [],
   rawR: [],
   rawG: [],
   rawB: [],
@@ -30,7 +56,7 @@ const state = {
   metrics: {
     bpm: 74, snrDb: 4.8, laplacianVar: 1900, audioHfRatio: 0.50,
     rppgScore: 90, textureScore: 88, audioScore: 85, trustScore: 88, fps: 30,
-    onnxRealProb: null
+    onnxRealProb: null, faceTracked: true, audioActive: true
   },
   sessionLog: [],
   frameCount: 0,
@@ -98,13 +124,127 @@ function softmax2(logits) {
   return [e0 / sum, e1 / sum];
 }
 
-function preprocessVideoForOnnx(video) {
-  const sw = video.videoWidth;
-  const sh = video.videoHeight;
-  const side = Math.min(sw, sh) * 0.85;
-  const sx = (sw - side) * 0.5;
-  const sy = (sh - side) * 0.5;
-  onnxCtx.drawImage(video, sx, sy, side, side, 0, 0, ONNX_INPUT_SIZE, ONNX_INPUT_SIZE);
+async function loadFaceDetector() {
+  if (state.faceDetector || state.faceDetectorStatus === 'loading' || state.faceDetectorStatus === 'fallback') return;
+  state.faceDetectorStatus = 'loading';
+  try {
+    const mp = window.MediaPipeVision || (window.mediaPipeReady ? await window.mediaPipeReady : null);
+    if (!mp || !mp.FilesetResolver || !mp.FaceDetector) {
+      throw new Error('MediaPipe Tasks Vision module unavailable.');
+    }
+    const vision = await mp.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
+    try {
+      state.faceDetector = await mp.FaceDetector.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: MEDIAPIPE_FACE_MODEL_URL, delegate: 'GPU' },
+        runningMode: 'VIDEO',
+        minDetectionConfidence: 0.45
+      });
+    } catch (_) {
+      state.faceDetector = await mp.FaceDetector.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: MEDIAPIPE_FACE_MODEL_URL, delegate: 'CPU' },
+        runningMode: 'VIDEO',
+        minDetectionConfidence: 0.45
+      });
+    }
+    state.faceDetectorStatus = 'loaded';
+    showToast('MediaPipe face tracking active.', 'success');
+  } catch (err) {
+    console.warn('PulseGuard face detector load failed, falling back to static ROI box:', err);
+    state.faceDetector = null;
+    state.faceDetectorStatus = 'fallback';
+  }
+}
+
+function updateTrackedFaceBox(video, nowMs) {
+  if (state.faceDetectorStatus !== 'loaded' || !state.faceDetector) {
+    state.rawFaceNorm = null;
+    state.trackedFaceNorm = null;
+    state.faceDetected = false;
+    return;
+  }
+
+  state.faceDetectFrame++;
+  if (state.faceDetectFrame % FACE_DETECT_EVERY_N_FRAMES === 0) {
+    try {
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      if (vw > 0 && vh > 0) {
+        const ts = Math.max(nowMs, state.lastVideoTimestampMs + 1);
+        state.lastVideoTimestampMs = ts;
+        const result = state.faceDetector.detectForVideo(video, ts);
+        const detections = (result && result.detections) ? result.detections : [];
+        if (detections.length > 0) {
+          let bestBox = null;
+          let bestArea = 0;
+          for (const det of detections) {
+            const bb = det.boundingBox;
+            if (!bb) continue;
+            const area = bb.width * bb.height;
+            if (area > bestArea) { bestArea = area; bestBox = bb; }
+          }
+          if (bestBox) {
+            const nx = Math.max(0, Math.min(1, bestBox.originX / vw));
+            const ny = Math.max(0, Math.min(1, bestBox.originY / vh));
+            const nw = Math.max(0.02, Math.min(1 - nx, bestBox.width / vw));
+            const nh = Math.max(0.02, Math.min(1 - ny, bestBox.height / vh));
+            state.rawFaceNorm = { x: nx, y: ny, w: nw, h: nh };
+            state.lastFaceSeenMs = nowMs;
+            state.faceDetected = true;
+          }
+        } else if (nowMs - state.lastFaceSeenMs > FACE_LOST_GRACE_MS) {
+          state.rawFaceNorm = null;
+          state.trackedFaceNorm = null;
+          state.faceDetected = false;
+        }
+      }
+    } catch (err) {
+      console.warn('PulseGuard face detection error:', err);
+    }
+  }
+
+  if (state.rawFaceNorm && state.faceDetected) {
+    if (!state.trackedFaceNorm) {
+      state.trackedFaceNorm = { ...state.rawFaceNorm };
+    } else {
+      state.trackedFaceNorm = {
+        x: emaSmooth(state.trackedFaceNorm.x, state.rawFaceNorm.x, FACE_BOX_SMOOTH_ALPHA),
+        y: emaSmooth(state.trackedFaceNorm.y, state.rawFaceNorm.y, FACE_BOX_SMOOTH_ALPHA),
+        w: emaSmooth(state.trackedFaceNorm.w, state.rawFaceNorm.w, FACE_BOX_SMOOTH_ALPHA),
+        h: emaSmooth(state.trackedFaceNorm.h, state.rawFaceNorm.h, FACE_BOX_SMOOTH_ALPHA)
+      };
+    }
+  }
+}
+
+function normToPixelBox(normBox, w, h) {
+  if (!normBox) return null;
+  return { x: normBox.x * w, y: normBox.y * h, w: normBox.w * w, h: normBox.h * h };
+}
+
+function preprocessVideoForOnnx(video, faceNorm) {
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  let sx = 0, sy = 0, sWidth = vw, sHeight = vh;
+
+  if (faceNorm && faceNorm.w > 0.02 && faceNorm.h > 0.02) {
+    const fw = faceNorm.w * vw;
+    const fh = faceNorm.h * vh;
+    const cx = (faceNorm.x + faceNorm.w * 0.5) * vw;
+    const cy = (faceNorm.y + faceNorm.h * 0.5) * vh;
+    const side = Math.min(Math.max(fw, fh) * (1 + FACE_CROP_PAD_RATIO * 2), vw, vh);
+    sx = Math.min(Math.max(0, cx - side * 0.5), vw - side);
+    sy = Math.min(Math.max(0, cy - side * 0.5), vh - side);
+    sWidth = side;
+    sHeight = side;
+  } else {
+    const side = Math.min(vw, vh) * 0.85;
+    sx = (vw - side) * 0.5;
+    sy = (vh - side) * 0.5;
+    sWidth = side;
+    sHeight = side;
+  }
+
+  onnxCtx.drawImage(video, sx, sy, sWidth, sHeight, 0, 0, ONNX_INPUT_SIZE, ONNX_INPUT_SIZE);
   const rgba = onnxCtx.getImageData(0, 0, ONNX_INPUT_SIZE, ONNX_INPUT_SIZE).data;
   const area = ONNX_INPUT_SIZE * ONNX_INPUT_SIZE;
   const tensorData = new Float32Array(3 * area);
@@ -121,10 +261,11 @@ async function runOnnxInference() {
   if (!state.onnxSession || state.onnxBusy) return;
   if (state.mode !== 'camera' && state.mode !== 'upload') return;
   if (videoEl.readyState < 2 || !videoEl.videoWidth || !videoEl.videoHeight) return;
+  if (state.faceDetectorStatus === 'loaded' && !state.faceDetected) return;
 
   state.onnxBusy = true;
   try {
-    const inputData = preprocessVideoForOnnx(videoEl);
+    const inputData = preprocessVideoForOnnx(videoEl, state.trackedFaceNorm);
     const inputTensor = new ort.Tensor('float32', inputData, [1, 3, ONNX_INPUT_SIZE, ONNX_INPUT_SIZE]);
     const inputName = (state.onnxSession.inputNames && state.onnxSession.inputNames[0]) || 'input';
     const outputName = (state.onnxSession.outputNames && state.onnxSession.outputNames[0]) || 'logits';
@@ -134,6 +275,7 @@ async function runOnnxInference() {
       const [fakeProb, realProb] = softmax2(out.data);
       state.onnxFakeProb = fakeProb;
       state.onnxRealProb = realProb;
+      state.smoothOnnxRealProb = emaSmooth(state.smoothOnnxRealProb, realProb, EMA_ALPHA);
     }
   } catch (err) {
     console.warn('PulseGuard ONNX inference error:', err);
@@ -232,10 +374,18 @@ function renderSyntheticFace(ctx, w, h, t, isDeepfake) {
   ctx.textAlign = 'left';
 }
 
-function drawROIOverlays(ctx, w, h, trustScore) {
+function drawROIOverlays(ctx, w, h, trustScore, faceBox = null) {
   if (!state.showROI) return;
-  const rois = getROIs(w, h, state.roiPreset);
   const color = trustScore >= 68 ? '#34d399' : trustScore >= 42 ? '#fbbf24' : '#fb7185';
+  if (faceBox) {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(34, 211, 238, 0.55)';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([6, 4]);
+    ctx.strokeRect(faceBox.x, faceBox.y, faceBox.w, faceBox.h);
+    ctx.restore();
+  }
+  const rois = getROIs(w, h, state.roiPreset, faceBox);
   ctx.lineWidth = 2;
   ctx.font = '600 10px JetBrains Mono, monospace';
   for (const roi of rois) {
@@ -249,6 +399,25 @@ function drawROIOverlays(ctx, w, h, trustScore) {
     ctx.fillRect(roi.x - 1, roi.y - 1, 7, 2);
     ctx.fillRect(roi.x - 1, roi.y - 1, 2, 7);
   }
+}
+
+function drawNoFaceOverlay(ctx, w, h) {
+  ctx.save();
+  ctx.font = '700 13px JetBrains Mono, monospace';
+  const label = 'No Face Tracked';
+  const tw = ctx.measureText(label).width;
+  const bx = (w - tw) * 0.5 - 14;
+  const by = 18;
+  ctx.fillStyle = 'rgba(2, 6, 23, 0.88)';
+  ctx.strokeStyle = 'rgba(251, 191, 36, 0.75)';
+  ctx.lineWidth = 1.5;
+  ctx.fillRect(bx, by, tw + 28, 30);
+  ctx.strokeRect(bx, by, tw + 28, 30);
+  ctx.fillStyle = '#fbbf24';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, w * 0.5, by + 15);
+  ctx.restore();
 }
 
 function stopActiveMedia() {
@@ -267,6 +436,18 @@ function resetBuffers() {
   state.onnxInferFrame = 0;
   state.onnxRealProb = null;
   state.onnxFakeProb = null;
+  state.faceDetectFrame = 0;
+  state.rawFaceNorm = null;
+  state.trackedFaceNorm = null;
+  state.faceDetected = false;
+  state.lastFaceSeenMs = 0;
+  state.smoothOnnxRealProb = null;
+  state.smoothRppgScore = null;
+  state.smoothAudioScore = null;
+  state.smoothTrustScore = null;
+  state.silentAudioFrames = 0;
+  state.audioActive = true;
+  state.lastDisplayMags = [];
 }
 
 function prewarmDemoBuffer(isDeepfake) {
@@ -388,14 +569,31 @@ function processFrame(now) {
 
   const dw = displayCanvas.width, dh = displayCanvas.height;
   const pw = procCanvas.width, ph = procCanvas.height;
+  const isLiveMode = state.mode === 'camera' || state.mode === 'upload';
 
-  if (state.mode === 'demo-real' || state.mode === 'demo-fake') {
+  let dispFaceBox = null;
+  let procFaceBox = null;
+
+  if (!isLiveMode) {
     state.demoTime += 0.033;
     renderSyntheticFace(displayCtx, dw, dh, state.demoTime, state.mode === 'demo-fake');
     procCtx.drawImage(displayCanvas, 0, 0, pw, ph);
-  } else if ((state.mode === 'camera' || state.mode === 'upload') && videoEl.readyState >= 2) {
+  } else if (videoEl.readyState >= 2) {
     displayCtx.drawImage(videoEl, 0, 0, dw, dh);
     procCtx.drawImage(videoEl, 0, 0, pw, ph);
+    updateTrackedFaceBox(videoEl, now);
+    dispFaceBox = normToPixelBox(state.trackedFaceNorm, dw, dh);
+    procFaceBox = normToPixelBox(state.trackedFaceNorm, pw, ph);
+
+    const trackerActive = state.faceDetectorStatus === 'loaded';
+    if (trackerActive && !state.faceDetected) {
+      drawNoFaceOverlay(displayCtx, dw, dh);
+      document.getElementById('overlay-bpm').textContent = 'HR: -- BPM';
+      state.metrics.faceTracked = false;
+      return;
+    }
+    state.metrics.faceTracked = true;
+
     state.onnxInferFrame++;
     if (state.onnxSession && state.onnxInferFrame % ONNX_INFER_EVERY_N_FRAMES === 0) {
       runOnnxInference();
@@ -407,7 +605,7 @@ function processFrame(now) {
   }
 
   const imgData = procCtx.getImageData(0, 0, pw, ph);
-  const { avgR, avgG, avgB, lapVar } = analyzeROIFrame(imgData, pw, ph, state.roiPreset);
+  const { avgR, avgG, avgB, lapVar } = analyzeROIFrame(imgData, pw, ph, state.roiPreset, procFaceBox);
 
   state.rawR.push(avgR); state.rawG.push(avgG); state.rawB.push(avgB);
   if (state.rawR.length > WINDOW_SIZE) { state.rawR.shift(); state.rawG.shift(); state.rawB.shift(); }
@@ -428,22 +626,39 @@ function processFrame(now) {
       }
     }
   }
+  state.lastDisplayMags = displayMags;
 
   const avgBandMag = bandCount > 0 ? totalBandMag / bandCount : 1e-6;
   const snrDb = 10 * Math.log10(Math.max(peakMag / Math.max(avgBandMag, 1e-6), 0.1));
   const estBpm = Math.round(((peakIdx * SAMPLE_RATE) / WINDOW_SIZE) * 60) || 0;
 
-  let hfEnergy = 0, lfEnergy = 0;
-  if (state.analyser && (state.mode === 'camera' || state.mode === 'upload')) {
+  let hfEnergy = 0, lfEnergy = 0, totalAudioEnergy = 0;
+  if (state.analyser && isLiveMode) {
     const rawAudio = new Uint8Array(state.analyser.frequencyBinCount);
     state.analyser.getByteFrequencyData(rawAudio);
     const step = Math.max(1, Math.floor(rawAudio.length / AUDIO_BINS));
     for (let i = 0; i < AUDIO_BINS; i++) {
       const v = rawAudio[i * step] || 0;
       state.audioSpec[i] = v;
+      totalAudioEnergy += v;
       if (i < AUDIO_BINS / 2) lfEnergy += v; else hfEnergy += v;
     }
+    const avgAudioEnergy = totalAudioEnergy / AUDIO_BINS;
+    const noAudioTrack = state.mode === 'upload' && videoEl.audioTracks && videoEl.audioTracks.length === 0;
+    if (noAudioTrack || avgAudioEnergy < AUDIO_SILENCE_THRESHOLD) {
+      state.silentAudioFrames++;
+      if (noAudioTrack || state.silentAudioFrames >= AUDIO_SILENCE_GRACE_FRAMES) {
+        state.audioActive = false;
+      }
+    } else {
+      state.silentAudioFrames = 0;
+      state.audioActive = true;
+    }
+  } else if (isLiveMode) {
+    state.audioActive = false;
+    state.audioSpec.fill(0);
   } else {
+    state.audioActive = true;
     const isFake = state.mode === 'demo-fake';
     for (let i = 0; i < AUDIO_BINS; i++) {
       const t = state.demoTime;
@@ -457,13 +672,15 @@ function processFrame(now) {
   }
   const audioHfRatio = hfEnergy / Math.max(lfEnergy, 1);
 
-  let rppgScore = Math.min(100, Math.max(8, ((snrDb - 1.0) / 5.2) * 100));
+  let rppgScore = isLiveMode
+    ? Math.min(100, Math.max(15, ((snrDb - 0.2) / 4.2) * 100))
+    : Math.min(100, Math.max(8, ((snrDb - 1.0) / 5.2) * 100));
   let textureScore = Math.min(100, Math.max(10, (lapVar / 90) * 100));
   let audioScore = Math.min(100, Math.max(10, (audioHfRatio / 0.32) * 100));
 
-  const usingOnnx = (state.mode === 'camera' || state.mode === 'upload') && state.onnxRealProb !== null;
+  const usingOnnx = isLiveMode && state.smoothOnnxRealProb !== null;
   if (usingOnnx) {
-    textureScore = Math.min(100, Math.max(1, state.onnxRealProb * 100));
+    textureScore = Math.min(100, Math.max(1, state.smoothOnnxRealProb * 100));
   }
 
   if (state.mode === 'demo-fake') {
@@ -472,15 +689,42 @@ function processFrame(now) {
     audioScore = Math.min(audioScore, 28);
   }
 
-  const rawTrust = rppgScore * 0.45 + textureScore * 0.30 + audioScore * 0.25;
-  const trustScore = Math.round(Math.min(99, Math.max(3, rawTrust / (0.85 + state.sensitivity * 0.15))));
+  let wRppg = 0.45, wVisual = 0.30, wAudio = 0.25;
+  if (isLiveMode) {
+    state.smoothRppgScore = emaSmooth(state.smoothRppgScore, rppgScore, EMA_ALPHA);
+    rppgScore = state.smoothRppgScore;
+    if (state.audioActive) {
+      state.smoothAudioScore = emaSmooth(state.smoothAudioScore, audioScore, EMA_ALPHA);
+      audioScore = state.smoothAudioScore;
+      wRppg = usingOnnx ? 0.35 : 0.45;
+      wVisual = usingOnnx ? 0.45 : 0.30;
+      wAudio = usingOnnx ? 0.20 : 0.25;
+    } else {
+      wRppg = usingOnnx ? 0.45 : 0.60;
+      wVisual = usingOnnx ? 0.55 : 0.40;
+      wAudio = 0.0;
+    }
+  }
+
+  const rawTrust = state.audioActive || !isLiveMode
+    ? (rppgScore * wRppg + textureScore * wVisual + audioScore * wAudio)
+    : (rppgScore * wRppg + textureScore * wVisual);
+  const adjustedTrust = Math.min(99, Math.max(3, rawTrust / (0.85 + state.sensitivity * 0.15)));
+  const trustScore = Math.round(isLiveMode
+    ? (state.smoothTrustScore = emaSmooth(state.smoothTrustScore, adjustedTrust, EMA_ALPHA))
+    : adjustedTrust);
 
   state.metrics = {
     bpm: estBpm, snrDb: Number(snrDb.toFixed(1)), laplacianVar: Math.round(lapVar),
-    audioHfRatio: Number(audioHfRatio.toFixed(2)), rppgScore: Math.round(rppgScore),
-    textureScore: Math.round(textureScore), audioScore: Math.round(audioScore),
+    audioHfRatio: state.audioActive || !isLiveMode ? Number(audioHfRatio.toFixed(2)) : 0,
+    rppgScore: Math.round(rppgScore),
+    textureScore: Math.round(textureScore),
+    audioScore: state.audioActive || !isLiveMode ? Math.round(audioScore) : null,
     trustScore, fps: state.metrics.fps,
-    onnxRealProb: usingOnnx ? Number(state.onnxRealProb.toFixed(4)) : null
+    onnxRealProb: usingOnnx ? Number(state.smoothOnnxRealProb.toFixed(4)) : null,
+    faceTracked: !isLiveMode || state.faceDetectorStatus !== 'loaded' || state.faceDetected,
+    audioActive: state.audioActive || !isLiveMode,
+    weights: { rppg: Math.round(wRppg * 100), visual: Math.round(wVisual * 100), audio: Math.round(wAudio * 100) }
   };
 
   if (state.frameCount % 25 === 0) {
@@ -488,21 +732,46 @@ function processFrame(now) {
     if (state.sessionLog.length > 120) state.sessionLog.shift();
   }
 
-  drawROIOverlays(displayCtx, dw, dh, trustScore);
+  drawROIOverlays(displayCtx, dw, dh, trustScore, dispFaceBox);
   updateUI(displayMags);
 }
 
 function updateUI(displayMags) {
   const m = state.metrics;
+  const isLiveMode = state.mode === 'camera' || state.mode === 'upload';
   document.getElementById('overlay-bpm').textContent = `HR: ${m.bpm || '--'} BPM`;
   document.getElementById('kpi-bpm').textContent = m.bpm || '--';
   document.getElementById('kpi-artifact').textContent = m.laplacianVar;
-  document.getElementById('kpi-audio').textContent = m.audioHfRatio.toFixed(2);
+  document.getElementById('kpi-audio').textContent = m.audioActive ? m.audioHfRatio.toFixed(2) : 'N/A';
   document.getElementById('rppg-snr-badge').textContent = `SNR: ${m.snrDb.toFixed(1)} dB`;
   document.getElementById('factor-rppg').textContent = `${m.rppgScore}%`;
   document.getElementById('factor-texture').textContent = `${m.textureScore}%`;
-  document.getElementById('factor-audio').textContent = `${m.audioScore}%`;
+  document.getElementById('factor-audio').textContent = m.audioActive && m.audioScore !== null ? `${m.audioScore}%` : 'N/A';
   document.getElementById('trust-score').textContent = `${m.trustScore}%`;
+
+  if (m.weights) {
+    const rLabel = document.getElementById('factor-rppg-label');
+    const vLabel = document.getElementById('factor-texture-label');
+    const aLabel = document.getElementById('factor-audio-label');
+    if (rLabel) rLabel.textContent = `1. rPPG Pulse Score (${m.weights.rppg}%)`;
+    if (vLabel) vLabel.textContent = m.onnxRealProb !== null
+      ? `2. Visual ONNX Score (${m.weights.visual}%)`
+      : `2. Spatial Texture Score (${m.weights.visual}%)`;
+    if (aLabel) aLabel.textContent = m.audioActive
+      ? `3. Audio Spectral Score (${m.weights.audio}%)`
+      : '3. Audio Spectral Score (Excluded)';
+  }
+
+  if (isLiveMode) {
+    const audioStatus = document.getElementById('audio-status');
+    if (!m.audioActive) {
+      audioStatus.textContent = 'No Audio (Excluded)';
+    } else if (state.mode === 'camera') {
+      audioStatus.textContent = 'Live Mic FFT';
+    } else if (state.mode === 'upload') {
+      audioStatus.textContent = 'File Audio FFT';
+    }
+  }
 
   const bar = document.getElementById('trust-bar');
   bar.style.width = `${m.trustScore}%`;
@@ -597,5 +866,5 @@ window.addEventListener('load', () => {
   if (window.lucide) lucide.createIcons();
   setMode('demo-real');
   requestAnimationFrame(processFrame);
-  setTimeout(() => { loadOnnxModel(); }, 0);
+  setTimeout(() => { loadOnnxModel(); loadFaceDetector(); }, 0);
 });
