@@ -122,6 +122,25 @@ function emaSmooth(prev, next, alpha = 0.2) {
   return prev + alpha * (next - prev);
 }
 
+function computeTemporalFlicker(lapDeltas) {
+  if (!lapDeltas || lapDeltas.length < 6) {
+    return { flickerIndex: 0, temporalScore: 85 };
+  }
+  let sumAbs = 0;
+  let sum2 = 0;
+  for (let i = 0; i < lapDeltas.length; i++) {
+    const d = lapDeltas[i];
+    sumAbs += Math.abs(d);
+    sum2 += d * d;
+  }
+  const n = lapDeltas.length;
+  const meanAbs = sumAbs / n;
+  const rms = Math.sqrt(sum2 / n);
+  const flickerIndex = Math.round(rms);
+  const temporalScore = Math.round(Math.min(100, Math.max(15, 100 - Math.max(0, meanAbs - 12) * 0.75)));
+  return { flickerIndex, temporalScore };
+}
+
 function clampROI(roi, w, h) {
   const x = Math.max(0, Math.min(w - 2, roi.x));
   const y = Math.max(0, Math.min(h - 2, roi.y));

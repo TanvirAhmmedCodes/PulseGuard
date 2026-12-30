@@ -1,11 +1,12 @@
 // PulseGuard Main App Controller - Stream Lifecycle, Face Tracking, Rendering & Forensics UI
-const ONNX_MODEL_URL = 'models/pulseguard_visual.onnx';
+const ONNX_MODEL_URL = 'models/pulseguard_visual.onnx?v=2';
 const ONNX_INPUT_SIZE = 224;
 const ONNX_MEAN = [0.485, 0.456, 0.406];
 const ONNX_STD = [0.229, 0.224, 0.225];
 const ONNX_INFER_EVERY_N_FRAMES = 5;
 
-const AUDIO_ONNX_MODEL_URL = 'models/pulseguard_audio.onnx';
+const AUDIO_ONNX_MODEL_URL = 'models/pulseguard_audio.onnx?v=2';
+const ONNX_MODEL_VERSION = 'v2';
 const AUDIO_MEL_BINS = 64;
 const AUDIO_MEL_FRAMES = 128;
 const AUDIO_MAX_FREQ_HZ = 8000;
@@ -13,6 +14,14 @@ const AUDIO_ANALYSER_FFT_SIZE = 1024;
 const AUDIO_ONNX_MIN_FRAMES = 32;
 const AUDIO_ONNX_INFER_EVERY_N_FRAMES = 25;
 const ORT_WASM_CDN = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
+
+const DETECTION_PROFILES = {
+  balanced: { label: 'Balanced', authMin: 66, uncertainMin: 46, strongAnomaly: 0.25 },
+  strict:   { label: 'Strict',   authMin: 74, uncertainMin: 52, strongAnomaly: 0.35 },
+  lenient:  { label: 'Lenient',  authMin: 60, uncertainMin: 40, strongAnomaly: 0.18 }
+};
+const LAP_DELTA_MAX_SAMPLES = 30;
+const FACE_JUMP_RESET_DIST = 0.08;
 
 const MEDIAPIPE_WASM_URL = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm';
 const MEDIAPIPE_FACE_MODEL_URL = 'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite';
@@ -34,6 +43,7 @@ const state = {
   running: true,
   showROI: true,
   roiPreset: 'standard',
+  detectionProfile: 'balanced',
   sensitivity: 1.0,
   stream: null,
   audioCtx: null,
@@ -43,12 +53,14 @@ const state = {
   mediaElAnalyser: null,
   onnxSession: null,
   onnxStatus: 'idle',
+  visualModelBytes: null,
   onnxBusy: false,
   onnxInferFrame: 0,
   onnxRealProb: null,
   onnxFakeProb: null,
   audioOnnxSession: null,
   audioOnnxStatus: 'idle',
+  audioModelBytes: null,
   audioOnnxBusy: false,
   audioOnnxInferFrame: 0,
   onnxAudioRealProb: null,
@@ -62,8 +74,11 @@ const state = {
   lastVideoTimestampMs: -1,
   rawFaceNorm: null,
   trackedFaceNorm: null,
+  prevFaceCenter: null,
   faceDetected: false,
   lastFaceSeenMs: 0,
+  prevLapVar: null,
+  lapDeltas: [],
   smoothOnnxRealProb: null,
   smoothRppgScore: null,
   smoothAudioScore: null,
@@ -79,7 +94,9 @@ const state = {
   metrics: {
     bpm: 74, snrDb: 4.8, laplacianVar: 1900, audioHfRatio: 0.50,
     rppgScore: 90, textureScore: 88, audioScore: 85, trustScore: 88, fps: 30,
-    onnxRealProb: null, onnxAudioRealProb: null, faceTracked: true, audioActive: true,
+    onnxRealProb: null, onnxAudioRealProb: null, rawVisProb: null, rawAudProb: null,
+    flickerIndex: 0, temporalScore: 85, detectionProfile: 'balanced',
+    faceTracked: true, audioActive: true,
     audioSampleRate: null, verdictReason: 'All active signals consistent', redFlags: []
   },
   sessionLog: [],
@@ -100,7 +117,27 @@ onnxCanvas.width = ONNX_INPUT_SIZE;
 onnxCanvas.height = ONNX_INPUT_SIZE;
 const onnxCtx = onnxCanvas.getContext('2d', { willReadFrequently: true });
 
-function updateArchStatusBadge(text, variant = 'amber') {
+function getActiveProfile() {
+  return DETECTION_PROFILES[state.detectionProfile] || DETECTION_PROFILES.balanced;
+}
+
+function formatBytes(bytes) {
+  if (!bytes || !Number.isFinite(bytes)) return 'size unknown';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+async function fetchModelSizeBytes(url) {
+  try {
+    const res = await fetch(url, { method: 'HEAD', cache: 'no-store' });
+    const cl = parseInt(res.headers.get('Content-Length') || '', 10);
+    return Number.isFinite(cl) && cl > 0 ? cl : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function updateArchStatusBadge(text, variant = 'amber', tooltip = '') {
   const badge = document.getElementById('arch-status-badge');
   if (!badge) return;
   const styles = {
@@ -110,19 +147,24 @@ function updateArchStatusBadge(text, variant = 'amber') {
   };
   badge.className = styles[variant] || styles.amber;
   badge.textContent = text;
+  badge.title = tooltip || text;
 }
 
 function refreshArchStatusBadge() {
   const hasVisual = state.onnxStatus === 'loaded';
   const hasAudio = state.audioOnnxStatus === 'loaded';
+  const parts = [];
+  if (hasVisual) parts.push(`Visual ${ONNX_MODEL_VERSION} (${formatBytes(state.visualModelBytes)})`);
+  if (hasAudio) parts.push(`Audio ${ONNX_MODEL_VERSION} (${formatBytes(state.audioModelBytes)})`);
+  const tooltip = parts.length > 0 ? parts.join(' | ') : 'Heuristic DSP mode (no ONNX model loaded)';
   if (hasVisual && hasAudio) {
-    updateArchStatusBadge('Dual-ONNX Loaded', 'emerald');
+    updateArchStatusBadge('Dual-ONNX Loaded', 'emerald', tooltip);
   } else if (hasVisual) {
-    updateArchStatusBadge('Visual ONNX Loaded', 'emerald');
+    updateArchStatusBadge('Visual ONNX Loaded', 'emerald', tooltip);
   } else if (hasAudio) {
-    updateArchStatusBadge('Audio ONNX Loaded', 'cyan');
+    updateArchStatusBadge('Audio ONNX Loaded', 'cyan', tooltip);
   } else {
-    updateArchStatusBadge('Heuristic Mode', 'amber');
+    updateArchStatusBadge('Heuristic Mode', 'amber', tooltip);
   }
 }
 
@@ -138,12 +180,15 @@ async function loadOnnxModel() {
     if (ort.env && ort.env.wasm) {
       ort.env.wasm.wasmPaths = ORT_WASM_CDN;
     }
-    state.onnxSession = await ort.InferenceSession.create(ONNX_MODEL_URL, {
-      executionProviders: ['wasm']
-    });
+    const [session, bytes] = await Promise.all([
+      ort.InferenceSession.create(ONNX_MODEL_URL, { executionProviders: ['wasm'] }),
+      fetchModelSizeBytes(ONNX_MODEL_URL)
+    ]);
+    state.onnxSession = session;
+    state.visualModelBytes = bytes;
     state.onnxStatus = 'loaded';
     refreshArchStatusBadge();
-    showToast('MobileNetV3 visual ONNX model loaded locally.', 'success');
+    showToast(`MobileNetV3 visual ONNX ${ONNX_MODEL_VERSION} loaded (${formatBytes(bytes)}).`, 'success');
   } catch (err) {
     console.warn('PulseGuard visual ONNX load failed, using fallback:', err);
     state.onnxSession = null;
@@ -164,12 +209,15 @@ async function loadAudioOnnxModel() {
     if (ort.env && ort.env.wasm) {
       ort.env.wasm.wasmPaths = ORT_WASM_CDN;
     }
-    state.audioOnnxSession = await ort.InferenceSession.create(AUDIO_ONNX_MODEL_URL, {
-      executionProviders: ['wasm']
-    });
+    const [session, bytes] = await Promise.all([
+      ort.InferenceSession.create(AUDIO_ONNX_MODEL_URL, { executionProviders: ['wasm'] }),
+      fetchModelSizeBytes(AUDIO_ONNX_MODEL_URL)
+    ]);
+    state.audioOnnxSession = session;
+    state.audioModelBytes = bytes;
     state.audioOnnxStatus = 'loaded';
     refreshArchStatusBadge();
-    showToast('Audio spoof ONNX model loaded locally.', 'success');
+    showToast(`Audio spoof ONNX ${ONNX_MODEL_VERSION} loaded (${formatBytes(bytes)}).`, 'success');
   } catch (err) {
     console.warn('PulseGuard audio ONNX load failed, using Web Audio heuristic:', err);
     state.audioOnnxSession = null;
@@ -561,7 +609,8 @@ function renderSyntheticFace(ctx, w, h, t, isDeepfake) {
 
 function drawROIOverlays(ctx, w, h, trustScore, faceBox = null) {
   if (!state.showROI) return;
-  const color = trustScore >= 68 ? '#34d399' : trustScore >= 45 ? '#fbbf24' : '#fb7185';
+  const prof = getActiveProfile();
+  const color = trustScore >= prof.authMin ? '#34d399' : trustScore >= prof.uncertainMin ? '#fbbf24' : '#fb7185';
   if (faceBox) {
     ctx.save();
     ctx.strokeStyle = 'rgba(34, 211, 238, 0.55)';
@@ -629,8 +678,11 @@ function resetBuffers() {
   state.faceDetectFrame = 0;
   state.rawFaceNorm = null;
   state.trackedFaceNorm = null;
+  state.prevFaceCenter = null;
   state.faceDetected = false;
   state.lastFaceSeenMs = 0;
+  state.prevLapVar = null;
+  state.lapDeltas = [];
   state.smoothOnnxRealProb = null;
   state.smoothRppgScore = null;
   state.smoothAudioScore = null;
@@ -821,6 +873,8 @@ function processFrame(now) {
     if (trackerActive && !state.faceDetected) {
       drawNoFaceOverlay(displayCtx, dw, dh);
       document.getElementById('overlay-bpm').textContent = 'HR: -- BPM';
+      state.prevLapVar = null;
+      state.prevFaceCenter = null;
       state.metrics.faceTracked = false;
       return;
     }
@@ -838,6 +892,32 @@ function processFrame(now) {
 
   const imgData = procCtx.getImageData(0, 0, pw, ph);
   const { avgR, avgG, avgB, lapVar } = analyzeROIFrame(imgData, pw, ph, state.roiPreset, procFaceBox);
+
+  let flickerIndex = 0;
+  let temporalScore = 85;
+  if (isLiveMode) {
+    let faceStable = true;
+    if (state.trackedFaceNorm) {
+      const cx = state.trackedFaceNorm.x + state.trackedFaceNorm.w * 0.5;
+      const cy = state.trackedFaceNorm.y + state.trackedFaceNorm.h * 0.5;
+      if (state.prevFaceCenter) {
+        const shift = Math.hypot(cx - state.prevFaceCenter.x, cy - state.prevFaceCenter.y);
+        if (shift > FACE_JUMP_RESET_DIST) {
+          faceStable = false;
+          state.prevLapVar = null;
+        }
+      }
+      state.prevFaceCenter = { x: cx, y: cy };
+    }
+    if (faceStable && state.prevLapVar !== null) {
+      state.lapDeltas.push(lapVar - state.prevLapVar);
+      if (state.lapDeltas.length > LAP_DELTA_MAX_SAMPLES) state.lapDeltas.shift();
+    }
+    state.prevLapVar = lapVar;
+    const flick = computeTemporalFlicker(state.lapDeltas);
+    flickerIndex = flick.flickerIndex;
+    temporalScore = flick.temporalScore;
+  }
 
   state.rawR.push(avgR); state.rawG.push(avgG); state.rawB.push(avgB);
   if (state.rawR.length > WINDOW_SIZE) { state.rawR.shift(); state.rawG.shift(); state.rawB.shift(); }
@@ -923,7 +1003,9 @@ function processFrame(now) {
 
   const usingOnnx = isLiveMode && state.smoothOnnxRealProb !== null;
   if (usingOnnx) {
-    textureScore = Math.min(100, Math.max(1, state.smoothOnnxRealProb * 100));
+    textureScore = Math.min(100, Math.max(1, state.smoothOnnxRealProb * 100 * 0.88 + temporalScore * 0.12));
+  } else if (isLiveMode) {
+    textureScore = Math.min(100, Math.max(10, textureScore * 0.80 + temporalScore * 0.20));
   }
 
   const usingAudioOnnx = isLiveMode && state.audioActive && state.smoothOnnxAudioRealProb !== null;
@@ -959,6 +1041,7 @@ function processFrame(now) {
     : (rppgScore * wRppg + textureScore * wVisual);
   let adjustedTrust = Math.min(99, Math.max(3, rawTrust / (0.85 + state.sensitivity * 0.15)));
 
+  const profile = getActiveProfile();
   const redFlags = [];
   let verdictReason = 'All active signals consistent';
   let hardCap = 99;
@@ -979,23 +1062,24 @@ function processFrame(now) {
     }
 
     let strongAnomaly = false;
-    if (usingOnnx && state.smoothOnnxRealProb < 0.18) {
-      adjustedTrust = Math.min(adjustedTrust * 0.60, 42);
-      hardCap = Math.min(hardCap, 42);
+    const anomCap = Math.max(30, profile.uncertainMin - 4);
+    if (usingOnnx && state.smoothOnnxRealProb < profile.strongAnomaly) {
+      adjustedTrust = Math.min(adjustedTrust * 0.60, anomCap);
+      hardCap = Math.min(hardCap, anomCap);
       strongAnomaly = true;
       redFlags.push('Visual ONNX high-confidence anomaly');
     }
-    if (usingAudioOnnx && state.smoothOnnxAudioRealProb < 0.18) {
-      adjustedTrust = Math.min(adjustedTrust * 0.62, 43);
-      hardCap = Math.min(hardCap, 43);
+    if (usingAudioOnnx && state.smoothOnnxAudioRealProb < profile.strongAnomaly) {
+      adjustedTrust = Math.min(adjustedTrust * 0.62, anomCap + 1);
+      hardCap = Math.min(hardCap, anomCap + 1);
       strongAnomaly = true;
       redFlags.push('Audio ONNX high-confidence anomaly');
     }
 
     const lowMods = activeMods.filter(mod => mod.prob < 0.42);
     if (!strongAnomaly && lowMods.length >= 2) {
-      adjustedTrust = Math.min(adjustedTrust * 0.72, 44);
-      hardCap = Math.min(hardCap, 44);
+      adjustedTrust = Math.min(adjustedTrust * 0.72, profile.uncertainMin - 2);
+      hardCap = Math.min(hardCap, profile.uncertainMin - 2);
       redFlags.push(`Agreement risk: ${lowMods.map(mod => mod.name).join(' + ')}`);
     }
 
@@ -1008,7 +1092,7 @@ function processFrame(now) {
 
     const hasDisagreement = !strongAnomaly && lowMods.length < 2 && highMod && lowMod && highMod.name !== lowMod.name;
     if (hasDisagreement) {
-      adjustedTrust = Math.min(64, Math.max(45, adjustedTrust * 0.85));
+      adjustedTrust = Math.min(profile.authMin - 2, Math.max(profile.uncertainMin, adjustedTrust * 0.85));
       verdictReason = `Signal disagreement: ${highMod.name} vs ${lowMod.name}`;
     } else if (redFlags.length > 0) {
       verdictReason = `Flagged by: ${redFlags.join(', ')}`;
@@ -1027,7 +1111,7 @@ function processFrame(now) {
   const trustScore = Math.round(Math.min(99, Math.max(3, trustScoreVal)));
 
   if (isLiveMode && redFlags.length === 0 && !verdictReason.startsWith('Signal disagreement:')) {
-    verdictReason = trustScore >= 68
+    verdictReason = trustScore >= profile.authMin
       ? 'All active signals consistent'
       : 'Borderline confidence across active signals';
   }
@@ -1042,6 +1126,11 @@ function processFrame(now) {
     trustScore, fps: state.metrics.fps,
     onnxRealProb: usingOnnx ? Number(state.smoothOnnxRealProb.toFixed(4)) : null,
     onnxAudioRealProb: usingAudioOnnx ? Number(state.smoothOnnxAudioRealProb.toFixed(4)) : null,
+    rawVisProb: isLiveMode && state.onnxRealProb !== null ? Number(state.onnxRealProb.toFixed(4)) : null,
+    rawAudProb: isLiveMode && state.audioActive && state.onnxAudioRealProb !== null ? Number(state.onnxAudioRealProb.toFixed(4)) : null,
+    flickerIndex,
+    temporalScore,
+    detectionProfile: state.detectionProfile,
     audioSampleRate,
     faceTracked: !isLiveMode || state.faceDetectorStatus !== 'loaded' || state.faceDetected,
     audioActive: state.audioActive || !isLiveMode,
@@ -1100,6 +1189,16 @@ function updateUI(displayMags) {
     }
   }
 
+  const telVis = document.getElementById('tel-vis-raw');
+  const telAud = document.getElementById('tel-aud-raw');
+  const telSnr = document.getElementById('tel-rppg-snr');
+  const telFlk = document.getElementById('tel-flicker');
+  if (telVis) telVis.textContent = m.rawVisProb !== null ? `${Math.round(m.rawVisProb * 100)}%` : 'N/A';
+  if (telAud) telAud.textContent = m.rawAudProb !== null ? `${Math.round(m.rawAudProb * 100)}%` : 'N/A';
+  if (telSnr) telSnr.textContent = `${m.snrDb.toFixed(1)} dB`;
+  if (telFlk) telFlk.textContent = `${m.flickerIndex || 0}`;
+
+  const prof = getActiveProfile();
   const bar = document.getElementById('trust-bar');
   bar.style.width = `${m.trustScore}%`;
   const card = document.getElementById('verdict-card');
@@ -1107,13 +1206,13 @@ function updateUI(displayMags) {
   const vDesc = document.getElementById('verdict-desc');
   const vReason = document.getElementById('verdict-reason');
 
-  if (m.trustScore >= 68) {
+  if (m.trustScore >= prof.authMin) {
     card.className = 'glass-card rounded-2xl p-5 border-l-4 border-l-emerald-500 transition-colors';
     vLabel.textContent = 'AUTHENTIC';
     vLabel.className = 'text-2xl font-extrabold tracking-tight text-emerald-400 mt-0.5';
     vDesc.textContent = 'Consistent biological pulse periodicity & natural spectral energy.';
     bar.className = 'h-full bg-gradient-to-r from-emerald-500 to-cyan-400 rounded-full transition-all duration-300';
-  } else if (m.trustScore >= 45) {
+  } else if (m.trustScore >= prof.uncertainMin) {
     card.className = 'glass-card rounded-2xl p-5 border-l-4 border-l-amber-400 transition-colors';
     vLabel.textContent = 'UNCERTAIN';
     vLabel.className = 'text-2xl font-extrabold tracking-tight text-amber-400 mt-0.5';
@@ -1134,7 +1233,7 @@ function updateUI(displayMags) {
       vReason.className = 'text-[11px] font-mono-tech text-rose-300 mt-1.5';
     } else if (reasonText.startsWith('Signal disagreement:')) {
       vReason.className = 'text-[11px] font-mono-tech text-amber-300 mt-1.5';
-    } else if (m.trustScore >= 68) {
+    } else if (m.trustScore >= prof.authMin) {
       vReason.className = 'text-[11px] font-mono-tech text-emerald-300/90 mt-1.5';
     } else if (state.mode === 'demo-fake') {
       vReason.className = 'text-[11px] font-mono-tech text-rose-300/90 mt-1.5';
@@ -1144,7 +1243,7 @@ function updateUI(displayMags) {
   }
 
   rppgChart.data.datasets[0].data = state.pulseBuf;
-  rppgChart.data.datasets[0].borderColor = m.trustScore >= 68 ? '#34d399' : m.trustScore >= 45 ? '#fbbf24' : '#fb7185';
+  rppgChart.data.datasets[0].borderColor = m.trustScore >= prof.authMin ? '#34d399' : m.trustScore >= prof.uncertainMin ? '#fbbf24' : '#fb7185';
   rppgChart.update('none');
   fftChart.data.datasets[0].data = displayMags;
   fftChart.update('none');
@@ -1187,6 +1286,13 @@ document.getElementById('btn-toggle-run').addEventListener('click', () => {
 document.getElementById('btn-reset').addEventListener('click', () => { resetBuffers(); showToast('Signal buffers reset.', 'info'); });
 document.getElementById('chk-roi').addEventListener('change', (e) => { state.showROI = e.target.checked; });
 document.getElementById('roi-preset').addEventListener('change', (e) => { state.roiPreset = e.target.value; });
+document.getElementById('detection-profile').addEventListener('change', (e) => {
+  state.detectionProfile = e.target.value;
+  state.metrics.detectionProfile = state.detectionProfile;
+  const prof = getActiveProfile();
+  updateUI(state.lastDisplayMags);
+  showToast(`Detection profile set to ${prof.label} (Auth >= ${prof.authMin}%, Risk < ${prof.uncertainMin}%).`, 'info');
+});
 document.getElementById('slider-sensitivity').addEventListener('input', (e) => {
   state.sensitivity = parseFloat(e.target.value);
   document.getElementById('sens-val').textContent = `${state.sensitivity.toFixed(1)}x`;
@@ -1195,7 +1301,8 @@ document.getElementById('slider-sensitivity').addEventListener('input', (e) => {
 document.getElementById('btn-export').addEventListener('click', () => {
   const payload = {
     app: 'PulseGuard Edge v1.0', exportedAt: new Date().toISOString(),
-    mode: state.mode, sensitivity: state.sensitivity, roiPreset: state.roiPreset,
+    mode: state.mode, detectionProfile: state.detectionProfile,
+    sensitivity: state.sensitivity, roiPreset: state.roiPreset,
     audioSampleRate: state.metrics.audioSampleRate,
     verdictReason: state.metrics.verdictReason,
     latestMetrics: state.metrics, samples: state.sessionLog
